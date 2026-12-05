@@ -1,4 +1,5 @@
-// Package cache holds cache entries. Redis is the only implementation.
+// Package cache stores response entries and serves the hit/miss flow in
+// front of an upstream. Redis is the only store.
 package cache
 
 import (

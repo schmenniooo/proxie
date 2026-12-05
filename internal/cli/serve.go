@@ -58,6 +58,12 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 
 	fwd := proxy.New(proxy.Options{Timeout: cfg.UpstreamTimeout})
+	layer := cache.NewLayer(logger, c, fwd, cache.LayerOptions{
+		TTL:           cfg.CacheTTL,
+		MaxEntryBytes: cfg.MaxEntryBytes,
+		KeyHeaders:    cfg.KeyHeaders,
+		IgnoreFields:  cfg.IgnoreFields,
+	})
 
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Addr)
 	if err != nil {
@@ -66,7 +72,7 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 	logger.Info("listening", slog.String("addr", ln.Addr().String()))
 
-	if err := server.Run(ctx, ln, server.New(logger, authenticator, fwd, cfg.MaxRequestBytes), logger, cfg.ShutdownTimeout); err != nil {
+	if err := server.Run(ctx, ln, server.New(logger, authenticator, layer, cfg.MaxRequestBytes), logger, cfg.ShutdownTimeout); err != nil {
 		logger.Error("server stopped with error", slog.Any("error", err))
 		return exitCode(1)
 	}

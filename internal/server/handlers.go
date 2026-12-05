@@ -8,15 +8,16 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/proxy"
 )
 
 // Handlers are the starting point of business logic.
 
-// proxyHandler forwards the request to the tenant's upstream and copies the
-// response back. Upstream failures become 502, upstream timeouts 504. Errors
-// are logged without the URL, headers or body.
-func proxyHandler(logger *slog.Logger, fwd *proxy.Forwarder, maxRequestBytes int64) gin.HandlerFunc {
+// proxyHandler serves the request from the cache or the tenant's upstream
+// and copies the response back. Upstream failures become 502, upstream
+// timeouts 504. Errors are logged without the URL, headers or body.
+func proxyHandler(logger *slog.Logger, layer *cache.Layer, maxRequestBytes int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 		tenant, ok := TenantFrom(c)
@@ -27,14 +28,16 @@ func proxyHandler(logger *slog.Logger, fwd *proxy.Forwarder, maxRequestBytes int
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "no tenant"})
 			return
 		}
-		// The result feeds the cache key once caching exists; for now only
-		// the side effect of a re-readable body matters.
-		if _, err := proxy.ReadBody(c.Request, maxRequestBytes); err != nil {
+		body, err := proxy.ReadBody(c.Request, maxRequestBytes)
+		if err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "could not read request body"})
 			return
 		}
 
-		resp, err := fwd.Forward(ctx, tenant, withoutPrefix(c.Request))
+		res, err := layer.RoundTrip(ctx, tenant, withoutPrefix(c.Request), body.Bytes, body.Oversize)
+		if res.Status != "" {
+			c.Header(cache.Header, res.Status)
+		}
 		if err != nil {
 			switch {
 			case errors.Is(err, proxy.ErrInvalidPath):
@@ -53,10 +56,11 @@ func proxyHandler(logger *slog.Logger, fwd *proxy.Forwarder, maxRequestBytes int
 			return
 		}
 		// WriteResponse closes the body too; closing twice is harmless and
-		// keeps the release visible here.
-		defer func() { _ = resp.Body.Close() }()
+		// keeps the release visible here. The close after a full read is
+		// what stores a cacheable response.
+		defer func() { _ = res.Response.Body.Close() }()
 
-		if err := proxy.WriteResponse(c.Writer, resp); err != nil {
+		if err := proxy.WriteResponse(c.Writer, res.Response); err != nil {
 			logUpstreamError(c, logger, tenant.Name, err)
 			// The status is already sent: cut the connection so the caller
 			// sees a broken response instead of a truncated one that looks
