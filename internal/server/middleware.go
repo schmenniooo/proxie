@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
+	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 )
 
@@ -72,6 +73,16 @@ func recovery(logger *slog.Logger) gin.HandlerFunc {
 			}
 			c.AbortWithStatus(http.StatusInternalServerError)
 		}()
+		c.Next()
+	}
+}
+
+// defaultCacheStatus marks every response BYPASS until the proxy handler
+// replaces it with HIT, MISS or BYPASS. It runs before the key check, so a
+// 401 or an unknown path still carries the header.
+func defaultCacheStatus() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Writer.Header().Set(cache.Header, cache.Bypass)
 		c.Next()
 	}
 }

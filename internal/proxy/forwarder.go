@@ -77,8 +77,8 @@ func (f *Forwarder) Forward(ctx context.Context, tenant config.Tenant, r *http.R
 	if tenant.UpstreamURL == nil {
 		return nil, fmt.Errorf("tenant %q has no upstream URL", tenant.Name)
 	}
-	if !safePath(r.URL.Path) {
-		return nil, ErrInvalidPath
+	if err := CheckPath(r.URL.Path); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, f.timeout)
 
@@ -121,8 +121,18 @@ func upstreamURL(base, req *url.URL) *url.URL {
 	return &u
 }
 
-// safePath reports whether path, the decoded request path (so %2e, %2F and
-// %5C are already resolved), holds no dot segment and no backslash.
+// CheckPath returns ErrInvalidPath when path, the decoded request path (so
+// %2e, %2F and %5C are already resolved), has a "." or ".." segment or a
+// backslash. The cache checks it before a hit, and Forward checks it again
+// before sending, so neither path serves or forwards such a request.
+func CheckPath(path string) error {
+	if !safePath(path) {
+		return ErrInvalidPath
+	}
+	return nil
+}
+
+// safePath reports whether path holds no dot segment and no backslash.
 func safePath(path string) bool {
 	if strings.Contains(path, `\`) {
 		return false

@@ -6,16 +6,16 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
-	"github.com/schmenniooo/proxie/internal/proxy"
+	"github.com/schmenniooo/proxie/internal/cache"
 )
 
 // New returns a Gin engine with middleware and all routes registered. Every
-// route requires a valid proxie key; every path is forwarded to the tenant's
-// upstream by fwd, with request bodies above maxRequestBytes streamed through
-// unbuffered.
-func New(logger *slog.Logger, a *auth.Authenticator, fwd *proxy.Forwarder, maxRequestBytes int64) *gin.Engine {
+// route requires a valid proxie key. Requests under /v1/upstream are served
+// by layer, which answers from the cache or the tenant's upstream. Request
+// bodies above maxRequestBytes are streamed through and not cached.
+func New(logger *slog.Logger, a *auth.Authenticator, layer *cache.Layer, maxRequestBytes int64) *gin.Engine {
 	r := gin.New()
-	r.Use(accessLog(logger), recovery(logger), requireProxieKey(a))
-	registerRoutes(r, proxyHandler(logger, fwd, maxRequestBytes))
+	r.Use(accessLog(logger), recovery(logger), defaultCacheStatus(), requireProxieKey(a))
+	registerRoutes(r, proxyHandler(logger, layer, maxRequestBytes))
 	return r
 }

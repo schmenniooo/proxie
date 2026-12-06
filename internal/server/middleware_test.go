@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
+	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/server"
 	"github.com/stretchr/testify/assert"
@@ -89,6 +90,7 @@ func TestRecoveryReturns500AndLogsWithoutHeaders(t *testing.T) {
 	r.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Equal(t, cache.Bypass, w.Header().Get(cache.Header))
 	assert.Contains(t, buf.String(), `"msg":"panic recovered"`)
 	assert.Contains(t, buf.String(), `"error":"boom"`)
 	assert.Contains(t, buf.String(), `"status":500`)

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/schmenniooo/proxie/internal/auth"
+	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -64,6 +65,7 @@ func TestProxyForwardsRequest(t *testing.T) {
 	assert.Equal(t, "Bearer provider-key", c.header.Get("Authorization"))
 	assert.Empty(t, c.header.Values(auth.Header))
 	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
 	assert.Equal(t, "r1", w.Header().Get("X-Request-Id"))
 	assert.JSONEq(t, `{"id":"1"}`, w.Body.String())
 }
@@ -76,6 +78,7 @@ func TestProxyPassesUpstreamErrors(t *testing.T) {
 		ServeHTTP(w, newRequest(t, http.MethodPost, "/v1/upstream/v1/messages"))
 
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
+	assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
 	assert.JSONEq(t, `{"error":"slow down"}`, w.Body.String())
 }
 
@@ -88,6 +91,7 @@ func TestProxyForwardsOversizeBody(t *testing.T) {
 		ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", body))
 
 	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, cache.Bypass, w.Header().Get(cache.Header))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	assert.Equal(t, body, c.body)
@@ -101,6 +105,7 @@ func TestProxyRejectsDotSegments(t *testing.T) {
 		ServeHTTP(w, newRequest(t, http.MethodGet, "/v1/upstream/%2e%2e/admin"))
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Equal(t, cache.Bypass, w.Header().Get(cache.Header))
 	assert.JSONEq(t, `{"error":"invalid request path"}`, w.Body.String())
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -133,6 +138,7 @@ func TestProxyUpstreamTimeoutReturns504(t *testing.T) {
 		ServeHTTP(w, newRequest(t, http.MethodPost, "/v1/upstream/v1/messages"))
 
 	assert.Equal(t, http.StatusGatewayTimeout, w.Code)
+	assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
 	assert.JSONEq(t, `{"error":"upstream timeout"}`, w.Body.String())
 }
 
@@ -144,6 +150,7 @@ func TestProxyUpstreamDownReturns502(t *testing.T) {
 		ServeHTTP(w, newRequest(t, http.MethodPost, "/v1/upstream/v1/messages"))
 
 	assert.Equal(t, http.StatusBadGateway, w.Code)
+	assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
 	assert.JSONEq(t, `{"error":"upstream unavailable"}`, w.Body.String())
 	assert.Contains(t, buf.String(), `"msg":"upstream request failed"`)
 	assert.Contains(t, buf.String(), `"tenant":"acme"`)
@@ -184,6 +191,7 @@ func TestProxyPassesEmptyUpstream404(t *testing.T) {
 				ServeHTTP(w, newRequest(t, method, "/v1/upstream/v1/missing"))
 
 			assert.Equal(t, http.StatusNotFound, w.Code)
+			assert.Equal(t, cache.Bypass, w.Header().Get(cache.Header))
 			assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
 			assert.Empty(t, w.Body.String())
 		})
@@ -219,4 +227,92 @@ func TestProxyStripsPrefixAndKeepsEncoding(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, "/files/a%2Fb?x=1", uri)
+}
+
+func TestProxyReplaysCachedPost(t *testing.T) {
+	var calls int
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		assert.Empty(t, r.Header.Values(cache.Header))
+		w.Header().Set("X-Request-Id", "r1")
+		_, _ = io.WriteString(w, `{"id":"1"}`)
+	})
+	engine := newServerWithUpstream(t, discard(), upstream, defaultTimeout, defaultMaxRequestBytes)
+	bodies := []string{`{"b":1,"a":2}`, `{"a":2,"b": 1}`}
+	for i, want := range []string{cache.Miss, cache.Hit} {
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", bodies[i]))
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, want, w.Header().Get(cache.Header))
+		assert.Equal(t, "r1", w.Header().Get("X-Request-Id"))
+		assert.JSONEq(t, `{"id":"1"}`, w.Body.String())
+	}
+	assert.Equal(t, 1, calls)
+}
+
+func TestProxyBypassSkipsCache(t *testing.T) {
+	var calls int
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		assert.Empty(t, r.Header.Values(cache.Header))
+		_, _ = io.WriteString(w, "v"+string(rune('0'+calls)))
+	})
+	engine := newServerWithUpstream(t, discard(), upstream, defaultTimeout, defaultMaxRequestBytes)
+	send := func(bypass string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"a":1}`)
+		if bypass != "" {
+			req.Header.Set(cache.Header, bypass)
+		}
+		engine.ServeHTTP(w, req)
+		return w
+	}
+
+	first, second, third := send(""), send("bypass"), send("")
+
+	assert.Equal(t, cache.Miss, first.Header().Get(cache.Header))
+	assert.Equal(t, "v1", first.Body.String())
+	assert.Equal(t, cache.Bypass, second.Header().Get(cache.Header))
+	assert.Equal(t, "v2", second.Body.String())
+	assert.Equal(t, cache.Hit, third.Header().Get(cache.Header))
+	assert.Equal(t, "v1", third.Body.String())
+	assert.Equal(t, 2, calls)
+}
+
+func TestProxyDoesNotCacheUpstreamErrorOrGet(t *testing.T) {
+	t.Run("upstream error", func(t *testing.T) {
+		var calls int
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			http.Error(w, "nope", http.StatusBadGateway)
+		})
+		engine := newServerWithUpstream(t, discard(), upstream, defaultTimeout, defaultMaxRequestBytes)
+		for range 2 {
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{}`))
+			assert.Equal(t, http.StatusBadGateway, w.Code)
+			assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
+		}
+		assert.Equal(t, 2, calls)
+	})
+
+	t.Run("GET", func(t *testing.T) {
+		var calls int
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			_, _ = io.WriteString(w, "ok")
+		})
+		engine := newServerWithUpstream(t, discard(), upstream, defaultTimeout, defaultMaxRequestBytes)
+		for range 2 {
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, newRequest(t, http.MethodGet, "/v1/upstream/v1/models"))
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, cache.Bypass, w.Header().Get(cache.Header))
+			assert.Equal(t, "ok", w.Body.String())
+		}
+		assert.Equal(t, 2, calls)
+	})
 }

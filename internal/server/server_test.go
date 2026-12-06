@@ -1,16 +1,19 @@
 package server_test
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
+	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/proxy"
 	"github.com/schmenniooo/proxie/internal/server"
@@ -24,7 +27,37 @@ const testKey = "acme-key"
 const (
 	defaultTimeout         = 120 * time.Second
 	defaultMaxRequestBytes = 10485760
+	defaultMaxEntryBytes   = 10485760
 )
+
+// memCache is an in-memory cache so server tests can exercise hit and miss
+// without Redis.
+type memCache struct {
+	mu sync.Mutex
+	m  map[string][]byte
+}
+
+func newMemCache() *memCache { return &memCache{m: map[string][]byte{}} }
+
+func (m *memCache) Get(_ context.Context, key string) ([]byte, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.m[key]
+	if !ok {
+		return nil, false, nil
+	}
+	return append([]byte(nil), v...), true, nil
+}
+
+func (m *memCache) Set(_ context.Context, key string, val []byte, _ time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.m[key] = append([]byte(nil), val...)
+	return nil
+}
+
+func (m *memCache) Ping(context.Context) error { return nil }
+func (m *memCache) Close() error               { return nil }
 
 // fakeUpstream answers 200 "ok" on every path except /nope, which answers
 // 404 "not found".
@@ -60,7 +93,12 @@ func newServerWithURL(t *testing.T, logger *slog.Logger, rawURL string, timeout 
 	require.NoError(t, err)
 	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u}})
 	require.NoError(t, err)
-	return server.New(logger, a, proxy.New(proxy.Options{Timeout: timeout}), maxRequestBytes)
+	layer := cache.NewLayer(logger, newMemCache(), proxy.New(proxy.Options{Timeout: timeout}), cache.LayerOptions{
+		TTL:           time.Hour,
+		MaxEntryBytes: defaultMaxEntryBytes,
+		KeyHeaders:    config.DefaultKeyHeaders,
+	})
+	return server.New(logger, a, layer, maxRequestBytes)
 }
 
 // newRequest returns a request that carries testKey.
@@ -88,4 +126,5 @@ func TestUnknownRouteWithoutKeyReturns401(t *testing.T) {
 	newServer(t, slog.New(slog.DiscardHandler)).ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.Equal(t, cache.Bypass, w.Header().Get(cache.Header))
 }

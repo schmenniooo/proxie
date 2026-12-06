@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -44,6 +45,7 @@ func TestPathOutsidePrefixIsNotProxied(t *testing.T) {
 		ServeHTTP(w, newRequest(t, http.MethodPost, "/v1/messages"))
 
 	assert.Equal(t, http.StatusNotFound, w.Code)
+	assert.Equal(t, cache.Bypass, w.Header().Get(cache.Header))
 	assert.JSONEq(t, `{"error":"not found"}`, w.Body.String())
 	assert.False(t, called)
 }
