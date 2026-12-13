@@ -75,9 +75,14 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
   nothing; the access log records `408`. If the upstream fails after the
   status was sent, the caller's connection is cut, so a truncated body never
   looks complete. Logs carry the tenant and path, never the upstream URL.
-- `PROXIE_UPSTREAM_TIMEOUT` covers the whole exchange, including reading the
-  response body. Until streaming (milestone 9) it also applies to streams, so
-  a stream longer than the timeout is cut.
+- `PROXIE_UPSTREAM_TIMEOUT` covers a non-streaming exchange, including reading
+  the response body. A response with `Content-Type: text/event-stream` is a
+  stream: `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` bounds the wait for the first
+  piece, from the start of the request, and `PROXIE_STREAM_IDLE_TIMEOUT`
+  bounds the silence between pieces. A stream that keeps producing pieces is
+  not cut by the non-streaming timeout. The status is unknown until the
+  response headers arrive, so a non-stream may use the whole non-streaming
+  timeout to produce them.
 
 ## Tenancy and auth
 
@@ -326,7 +331,7 @@ milestone is done in the pull request that is linked or currently open.
 - [x] 6. Cache layer: hit/miss, TTL, `X-Proxie-Cache`, bypass, 2xx only
 - [ ] 7. Coalescing for non-streaming requests
 - [ ] 8. Metrics and health endpoints on the admin port
-- [ ] 9. Streaming: tee, store after clean end, replay, hang-up handling
+- [x] 9. Streaming: tee, store after clean end, replay, hang-up handling
 - [x] 10. Dockerfile and CI/CD (may move earlier, right after milestone 1)
 
 ## Open items

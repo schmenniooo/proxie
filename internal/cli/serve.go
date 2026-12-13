@@ -57,7 +57,11 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		logger.Warn("redis unreachable, requests will not be cached until it is back", slog.Any("error", err))
 	}
 
-	fwd := proxy.New(proxy.Options{Timeout: cfg.UpstreamTimeout})
+	fwd := proxy.New(proxy.Options{
+		Timeout:                cfg.UpstreamTimeout,
+		StreamFirstByteTimeout: cfg.StreamFirstByteTimeout,
+		StreamIdleTimeout:      cfg.StreamIdleTimeout,
+	})
 	layer := cache.NewLayer(logger, c, fwd, cache.LayerOptions{
 		TTL:           cfg.CacheTTL,
 		MaxEntryBytes: cfg.MaxEntryBytes,
