@@ -2,17 +2,20 @@ package cli_test
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestServeStartsAndStops(t *testing.T) {
 	mr := miniredis.RunT(t)
 	env := validEnv(mr.Addr())
 	env["PROXIE_ADDR"] = "127.0.0.1:0"
+	env["PROXIE_ADMIN_ADDR"] = "127.0.0.1:0"
 	setEnv(t, env)
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
@@ -21,8 +24,33 @@ func TestServeStartsAndStops(t *testing.T) {
 
 	assert.Equal(t, 0, code)
 	assert.Contains(t, stdout, "msg=listening")
+	assert.Contains(t, stdout, "admin_addr=")
 	assert.Contains(t, stdout, `msg="proxie stopped"`)
 	assert.NotContains(t, stdout, "key-secret")
+}
+
+func TestServeAdminListenErrorReleasesProxyPort(t *testing.T) {
+	mr := miniredis.RunT(t)
+	setEnv(t, validEnv(mr.Addr()))
+
+	proxyLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	proxyAddr := proxyLn.Addr().String()
+	require.NoError(t, proxyLn.Close())
+
+	adminLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = adminLn.Close() })
+
+	code, stdout, _ := run(t.Context(), "serve", "--addr", proxyAddr, "--admin-addr", adminLn.Addr().String())
+
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stdout, "listen failed")
+	assert.NotContains(t, stdout, "proxie stopped")
+
+	again, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", proxyAddr)
+	require.NoError(t, err)
+	require.NoError(t, again.Close())
 }
 
 func TestServeInvalidConfig(t *testing.T) {

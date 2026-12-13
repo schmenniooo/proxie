@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"maps"
 	"net/url"
@@ -235,6 +236,35 @@ func TestConfigLogValueMasksSecrets(t *testing.T) {
 	assert.Contains(t, buf.String(), `"redis_password_set":true`)
 	assert.Contains(t, buf.String(), `"tenants":{"acme":{"keys":2,`)
 	assert.Contains(t, buf.String(), "cache:6379")
+}
+
+func TestWriteMaskedJSONHidesSecrets(t *testing.T) {
+	cfg, err := load(t, map[string]string{
+		"PROXIE_UPSTREAM_URL":   "https://user:upstreamsecret@api.example.com/v1?key=querysecret",
+		"PROXIE_REDIS_URL":      "redis://user:urlsecret@cache:6379",
+		"PROXIE_REDIS_PASSWORD": "envsecret",
+		"PROXIE_API_KEY_ACME":   "keysecret1,keysecret2",
+	}, nil)
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	require.NoError(t, cfg.WriteMaskedJSON(&buf))
+
+	for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret"} {
+		assert.NotContains(t, buf.String(), secret)
+	}
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &got))
+	assert.Equal(t, "1h0m0s", got["cache_ttl"])
+	assert.True(t, got["redis_password_set"].(bool))
+	assert.InDelta(t, 10485760, got["max_request_bytes"], 0)
+	tenants, ok := got["tenants"].(map[string]any)
+	require.True(t, ok)
+	acme, ok := tenants["acme"].(map[string]any)
+	require.True(t, ok)
+	assert.InDelta(t, 2, acme["keys"], 0)
+	assert.Contains(t, acme["upstream_url"], "api.example.com/v1")
+	assert.NotContains(t, acme["upstream_url"], "querysecret")
 }
 
 func TestConfigLogValueShowsReadableDurations(t *testing.T) {

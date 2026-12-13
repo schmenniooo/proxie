@@ -15,6 +15,9 @@ FROM gcr.io/distroless/static:nonroot
 # container.
 COPY --from=build /proxie /usr/local/bin/proxie
 EXPOSE 8080
+# The admin listener (PROXIE_ADMIN_ADDR, default :9090) is intentionally not
+# exposed. It is unauthenticated and must stay on a private network.
+
 # The CLI is the entrypoint: `docker run <image> doctor` runs another command.
 ENTRYPOINT ["/usr/local/bin/proxie"]
 CMD ["serve"]
