@@ -20,12 +20,21 @@ two env files, each with a committed example that explains it:
   including a provider key. Only the curl test container loads it, so that key
   never reaches the proxie container.
 
-Both are gitignored and kept out of the Docker build. `task run` starts proxie
-and Redis with Docker Compose on port 8080 in the background (`task down`
-stops them). Point an
-SDK at `http://localhost:8080/v1/upstream`; everything after that prefix is
-forwarded to the tenant's upstream. `task test` and `task lint` run
-in containers too.
+Both are gitignored and kept out of the Docker build. `task run` starts proxie,
+Redis, and Ollama with Docker Compose on port 8080 in the background
+(`task down` stops them). The first run downloads the Ollama image and the
+`smollm2:135m` model (kept in a volume after that).
+
+Ollama stands in for a hosted provider. It is not published on the host.
+Point an SDK at `http://localhost:8080/v1/upstream`; everything after that
+prefix is forwarded to the tenant's upstream, which by default is
+`http://ollama:11434` inside the compose network. An OpenAI-compatible client
+then calls `/v1/chat/completions` and proxie forwards that to Ollama, the same
+shape as pointing the client at Anthropic or OpenAI in production. Set
+`PROXIE_UPSTREAM_URL` in `.env.proxie` to a hosted base URL (for example
+`https://api.anthropic.com`) when the request should go there instead.
+`task request` sends one such call from `.env.test`. `task test` and
+`task lint` run in containers too, and they do not start Ollama.
 
 ## Commands
 
