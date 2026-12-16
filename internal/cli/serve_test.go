@@ -27,6 +27,7 @@ func TestServeStartsAndStops(t *testing.T) {
 	assert.Contains(t, stdout, "admin_addr=")
 	assert.Contains(t, stdout, `msg="proxie stopped"`)
 	assert.NotContains(t, stdout, "key-secret")
+	assert.NotContains(t, stdout, "admin-secret")
 }
 
 func TestServeAdminListenErrorReleasesProxyPort(t *testing.T) {

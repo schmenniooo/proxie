@@ -95,6 +95,9 @@ func requireProxieKey(a *auth.Authenticator) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		keys := c.Request.Header.Values(auth.Header)
 		c.Request.Header.Del(auth.Header)
+		// The admin token is not a tenant credential and must not be
+		// forwarded to an upstream.
+		c.Request.Header.Del(auth.AdminHeader)
 
 		if len(keys) != 1 {
 			unauthorized(c)
@@ -112,6 +115,21 @@ func requireProxieKey(a *auth.Authenticator) gin.HandlerFunc {
 
 func unauthorized(c *gin.Context) {
 	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid proxie key"})
+}
+
+// requireAdminToken answers 401 unless X-Proxie-Admin-Token is the single
+// admin token. A tenant key does not match. The header is removed either
+// way, and the token is never logged.
+func requireAdminToken(token *auth.AdminToken) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		got := c.Request.Header.Values(auth.AdminHeader)
+		c.Request.Header.Del(auth.AdminHeader)
+		if len(got) != 1 || !token.Allows(got[0]) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid admin token"})
+			return
+		}
+		c.Next()
+	}
 }
 
 // TenantFrom returns the tenant that requireProxieKey resolved for the

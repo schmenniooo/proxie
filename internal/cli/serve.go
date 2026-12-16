@@ -81,11 +81,16 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		slog.String("admin_addr", adminLn.Addr().String()),
 	)
 
+	adminToken, err := auth.NewAdminToken(cfg.AdminAPIToken)
+	if err != nil {
+		return fmt.Errorf("invalid configuration:\n%w", err)
+	}
 	metrics := server.NewMetrics()
 	if err := server.RunAll(ctx, []server.Endpoint{
 		{Listener: proxyLn, Handler: server.New(logger, authenticator, layer, cfg.MaxRequestBytes, metrics)},
 		{Listener: adminLn, Handler: server.NewAdmin(logger, server.AdminOptions{
 			Config:       cfg,
+			Token:        adminToken,
 			Pinger:       c,
 			RedisTimeout: cfg.RedisTimeout,
 			Metrics:      metrics,

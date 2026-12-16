@@ -16,12 +16,15 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+const adminToken = "admin-secret"
 
 type pingFunc func(context.Context) error
 
@@ -42,6 +45,7 @@ func adminConfig(t *testing.T) *config.Config {
 		MaxEntryBytes:          10,
 		Addr:                   ":8080",
 		AdminAddr:              ":9090",
+		AdminAPIToken:          adminToken,
 		UpstreamTimeout:        time.Second,
 		StreamFirstByteTimeout: time.Second,
 		StreamIdleTimeout:      time.Second,
@@ -76,8 +80,12 @@ func newAdmin(t *testing.T, logger *slog.Logger, metrics *server.Metrics, ping s
 	if timeout == 0 {
 		timeout = time.Second
 	}
+	cfg := adminConfig(t)
+	token, err := auth.NewAdminToken(cfg.AdminAPIToken)
+	require.NoError(t, err)
 	return server.NewAdmin(logger, server.AdminOptions{
-		Config:       adminConfig(t),
+		Config:       cfg,
+		Token:        token,
 		Pinger:       ping,
 		RedisTimeout: timeout,
 		Metrics:      metrics,
@@ -88,6 +96,7 @@ func adminGet(t *testing.T, engine *gin.Engine, target string) *httptest.Respons
 	t.Helper()
 	w := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+	req.Header.Set(auth.AdminHeader, adminToken)
 	engine.ServeHTTP(w, req)
 	return w
 }
@@ -148,22 +157,69 @@ func TestReadyzBoundsThePing(t *testing.T) {
 	assert.LessOrEqual(t, remaining, timeout)
 }
 
-func TestAdminEndpointsNeedNoKeyAndAreReadOnly(t *testing.T) {
+func TestAdminEndpointsRequireTheAdminToken(t *testing.T) {
 	engine := newAdmin(t, nil, nil, nil, 0)
-	for _, path := range []string{"/healthz", "/readyz", "/metrics", "/config", "/tenants"} {
+	for _, path := range []string{"/healthz", "/readyz", "/metrics", "/config", "/tenants", "/nope"} {
+		t.Run("missing "+path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+			engine.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusUnauthorized, w.Code)
+			assert.JSONEq(t, `{"error":"missing or invalid admin token"}`, w.Body.String())
+		})
+		t.Run("tenant key "+path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+			req.Header.Set(auth.Header, "keysecret1")
+			engine.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusUnauthorized, w.Code)
+			assert.NotContains(t, w.Body.String(), "keysecret1")
+		})
 		t.Run("get "+path, func(t *testing.T) {
 			w := adminGet(t, engine, path)
+			if path == "/nope" {
+				assert.Equal(t, http.StatusNotFound, w.Code)
+				return
+			}
 			assert.Equal(t, http.StatusOK, w.Code)
-			assert.NotContains(t, w.Body.String(), "proxie key")
+			assert.NotContains(t, w.Body.String(), adminToken)
 		})
 		t.Run("post "+path, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`{"x":1}`))
+			req.Header.Set(auth.AdminHeader, adminToken)
 			engine.ServeHTTP(w, req)
 			assert.Equal(t, http.StatusNotFound, w.Code)
 			assert.NotContains(t, w.Body.String(), `"status":"ok"`)
 		})
 	}
+}
+
+func TestAdminTokenRejectsWrongAndRepeatedValues(t *testing.T) {
+	logger, buf := bufferLogger()
+	engine := newAdmin(t, logger, nil, nil, 0)
+	for _, values := range [][]string{{"wrong-token"}, {adminToken, adminToken}} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil)
+		for _, v := range values {
+			req.Header.Add(auth.AdminHeader, v)
+		}
+		engine.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	}
+	assert.NotContains(t, buf.String(), adminToken)
+	assert.NotContains(t, buf.String(), "wrong-token")
+}
+
+func TestAdminTokenDoesNotOpenTheProxy(t *testing.T) {
+	w := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil)
+	req.Header.Set(auth.AdminHeader, adminToken)
+
+	newServer(t, discard()).ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.NotContains(t, w.Body.String(), adminToken)
 }
 
 func TestAdminUnknownPathIs404(t *testing.T) {
@@ -181,6 +237,7 @@ func TestAdminAccessLogOmitsQuery(t *testing.T) {
 	assert.Contains(t, buf.String(), `"path":"/healthz"`)
 	assert.Contains(t, buf.String(), `"status":200`)
 	assert.NotContains(t, buf.String(), "querysecret")
+	assert.NotContains(t, buf.String(), adminToken)
 }
 
 func TestAdminRecoveryDoesNotLogHeaders(t *testing.T) {
@@ -189,6 +246,7 @@ func TestAdminRecoveryDoesNotLogHeaders(t *testing.T) {
 	engine.GET("/panic", func(*gin.Context) { panic("boom") })
 	w := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/panic", nil)
+	req.Header.Set(auth.AdminHeader, adminToken)
 	req.Header.Set("X-Api-Key", "apisecret")
 
 	engine.ServeHTTP(w, req)
@@ -196,12 +254,16 @@ func TestAdminRecoveryDoesNotLogHeaders(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 	assert.Contains(t, buf.String(), `"msg":"panic recovered"`)
 	assert.NotContains(t, buf.String(), "apisecret")
+	assert.NotContains(t, buf.String(), adminToken)
 }
 
 func TestConfigEndpointMatchesMaskedJSON(t *testing.T) {
 	cfg := adminConfig(t)
+	token, err := auth.NewAdminToken(cfg.AdminAPIToken)
+	require.NoError(t, err)
 	engine := server.NewAdmin(discard(), server.AdminOptions{
 		Config:       cfg,
+		Token:        token,
 		Pinger:       pingFunc(func(context.Context) error { return nil }),
 		RedisTimeout: time.Second,
 		Metrics:      server.NewMetrics(),
@@ -243,7 +305,7 @@ func TestAdminConfigAndTenantsHideSecrets(t *testing.T) {
 	hash := hex.EncodeToString(sum[:])
 	for _, path := range []string{"/config", "/tenants", "/healthz", "/readyz", "/metrics"} {
 		body := adminGet(t, engine, path+"?key=querysecret").Body.String()
-		for _, secret := range []string{"keysecret1", "keysecret2", "zetasecret", "upstreamsecret", "querysecret", "urlsecret", "envsecret", hash} {
+		for _, secret := range []string{"keysecret1", "keysecret2", "zetasecret", "upstreamsecret", "querysecret", "urlsecret", "envsecret", adminToken, hash} {
 			assert.NotContains(t, body, secret, path)
 		}
 	}

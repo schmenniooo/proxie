@@ -23,11 +23,13 @@ func New(logger *slog.Logger, a *auth.Authenticator, layer *cache.Layer, maxRequ
 	return r
 }
 
-// AdminOptions configures the unauthenticated admin listener. Do not publish
-// that listener: it has no proxie key.
+// AdminOptions configures the admin listener. Every request needs Token.
+// Do not publish the listener.
 type AdminOptions struct {
 	// Config is the resolved configuration. /config and /tenants mask secrets.
 	Config *config.Config
+	// Token is PROXIE_ADMIN_API_TOKEN. It is not a tenant key.
+	Token *auth.AdminToken
 	// Pinger checks Redis for /readyz. *cache.Redis implements it.
 	Pinger Pinger
 	// RedisTimeout bounds the readiness ping (PROXIE_REDIS_TIMEOUT).
@@ -37,11 +39,11 @@ type AdminOptions struct {
 }
 
 // NewAdmin returns the engine for the admin listener. It uses the same
-// access log and recovery middleware as the proxy and does not check the
-// proxie key.
+// access log and recovery middleware as the proxy. It checks the admin
+// token instead of a proxie key.
 func NewAdmin(logger *slog.Logger, opts AdminOptions) *gin.Engine {
 	r := gin.New()
-	r.Use(accessLog(logger), recovery(logger))
+	r.Use(accessLog(logger), recovery(logger), requireAdminToken(opts.Token))
 	registerAdminRoutes(r, logger, opts)
 	return r
 }
