@@ -181,10 +181,15 @@ never share an entry.
   identical requests on a cold cache trigger one upstream call, the others wait
   and share the result.
 - The upstream call is independent of any single caller's connection, so the
-  first caller leaving does not fail the waiting callers. The result is cached.
+  first caller leaving does not fail the waiting callers. The flight reads the
+  response itself, so the result is cached even when no caller is left to
+  read it.
 - If the shared call fails, all waiting callers get that error. There is no
   automatic retry.
-- Streaming requests are not coalesced.
+- Streaming requests are not coalesced. A request whose JSON body has a
+  top-level `stream` value of true is forwarded on its own. A response of
+  `Content-Type: text/event-stream` is not shared either: one caller keeps
+  that live response, and any other waiter makes its own upstream call.
 - Known limitation: coalescing is per process. With N replicas, identical
   simultaneous requests can reach the upstream up to N times. A Redis lock
   could fix this later.
@@ -363,7 +368,7 @@ milestone is done in the pull request that is linked or currently open.
   and `PROXIE_UPSTREAM_URL_<TENANT>` is done in config)
 - [x] 5. Proxy core: reverse proxy, non-streaming, timeouts, body limit
 - [x] 6. Cache layer: hit/miss, TTL, `X-Proxie-Cache`, bypass, 2xx only
-- [ ] 7. Coalescing for non-streaming requests
+- [x] 7. Coalescing for non-streaming requests
 - [x] 8. Admin listener: `/healthz`, `/readyz`, `/metrics`, `/config`, `/tenants`
 - [x] 9. Streaming: tee, store after clean end, replay, hang-up handling
 - [x] 10. Dockerfile and CI/CD (may move earlier, right after milestone 1)
