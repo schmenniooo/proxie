@@ -4,15 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/cache"
-	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/proxy"
 )
 
@@ -109,67 +106,6 @@ func withoutPrefix(r *http.Request) *http.Request {
 // bytes.
 func notFoundHandler(c *gin.Context) {
 	c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
-}
-
-// Pinger checks that Redis is reachable. *cache.Redis implements it.
-type Pinger interface {
-	Ping(context.Context) error
-}
-
-func healthz(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"status": "ok"})
-}
-
-// readyz pings Redis within timeout. proxie fails open, so an unreachable
-// Redis stays 200 with redis "down": a cache outage must not take every
-// replica out of the load balancer. The ping error can repeat a Redis URL,
-// so it is neither returned nor logged.
-func readyz(logger *slog.Logger, p Pinger, timeout time.Duration) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
-		defer cancel()
-
-		status, redis := "ok", "up"
-		if err := p.Ping(ctx); err != nil {
-			status, redis = "degraded", "down"
-			// err can repeat the Redis URL, which may hold a password.
-			logger.WarnContext(c.Request.Context(), "redis unreachable", slog.String("check", "readyz"))
-		}
-		c.JSON(http.StatusOK, gin.H{"status": status, "redis": redis})
-	}
-}
-
-func configHandler(cfg *config.Config) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.Header("Content-Type", "application/json; charset=utf-8")
-		if err := cfg.WriteMaskedJSON(c.Writer); err != nil && !c.Writer.Written() {
-			c.AbortWithStatus(http.StatusInternalServerError)
-		}
-	}
-}
-
-// tenantView is one tenant on GET /tenants. Keys is a count. The key
-// material and its hash are not fields.
-type tenantView struct {
-	Name        string `json:"name"`
-	Keys        int    `json:"keys"`
-	UpstreamURL string `json:"upstream_url"`
-}
-
-func tenantsHandler(cfg *config.Config) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		names := slices.Sorted(maps.Keys(cfg.Tenants))
-		out := make([]tenantView, 0, len(names))
-		for _, name := range names {
-			t := cfg.Tenants[name]
-			out = append(out, tenantView{
-				Name:        name,
-				Keys:        len(t.Keys),
-				UpstreamURL: config.RedactURL(t.UpstreamURL),
-			})
-		}
-		c.JSON(http.StatusOK, out)
-	}
 }
 
 func logUpstreamError(c *gin.Context, logger *slog.Logger, tenant string, err error) {

@@ -301,7 +301,8 @@ cmd/proxie/        main.go, signal handling, hands off to internal/cli
 internal/cli/      Kong root command and the serve, doctor, config, version commands
 internal/doctor/   doctor checks and their table/JSON output
 internal/server/   engine setup (server.go), routes (routes.go), handlers (handlers.go),
-                   middleware (middleware.go), metrics (metrics.go), serve and shutdown (run.go)
+                   admin handlers (admin.go), middleware (middleware.go), metrics (metrics.go),
+                   serve and shutdown (run.go)
 internal/config/   config struct (env vars and flags), validation, tenants
 internal/logging/  slog setup, stdout plus optional rotated file
 internal/keygen/   canonicalization and cache key building
