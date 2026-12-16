@@ -300,7 +300,11 @@ exactly one `_test.go` next to it.
 ## Delivery
 
 - Multi-stage Dockerfile. Docker Compose (`compose.yaml`) runs tests, lint and a
-  local proxie with Redis, so development needs only Docker and Task.
+  local proxie with Redis and Ollama, so development needs only Docker and Task.
+  Ollama is the local stand-in for a hosted provider: it is not published on
+  the host, and callers reach it only through proxie (`/v1/upstream/...`), the
+  same path they would use for Anthropic or OpenAI. The pulled model is
+  `smollm2:135m`. A hosted provider is still just a different upstream URL.
 - Local settings live in two gitignored env files, each with a committed
   example: `.env.proxie` (proxie's own settings, loaded into the proxie
   container) and `.env.test` (values for `task request`, including a provider
