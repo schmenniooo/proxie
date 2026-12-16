@@ -75,9 +75,14 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
   nothing; the access log records `408`. If the upstream fails after the
   status was sent, the caller's connection is cut, so a truncated body never
   looks complete. Logs carry the tenant and path, never the upstream URL.
-- `PROXIE_UPSTREAM_TIMEOUT` covers the whole exchange, including reading the
-  response body. Until streaming (milestone 9) it also applies to streams, so
-  a stream longer than the timeout is cut.
+- `PROXIE_UPSTREAM_TIMEOUT` covers a non-streaming exchange, including reading
+  the response body. A response with `Content-Type: text/event-stream` is a
+  stream: `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` bounds the wait for the first
+  piece, from the start of the request, and `PROXIE_STREAM_IDLE_TIMEOUT`
+  bounds the silence between pieces. A stream that keeps producing pieces is
+  not cut by the non-streaming timeout. The status is unknown until the
+  response headers arrive, so a non-stream may use the whole non-streaming
+  timeout to produce them.
 
 ## Tenancy and auth
 
@@ -330,7 +335,11 @@ exactly one `_test.go` next to it.
 ## Delivery
 
 - Multi-stage Dockerfile. Docker Compose (`compose.yaml`) runs tests, lint and a
-  local proxie with Redis, so development needs only Docker and Task.
+  local proxie with Redis and Ollama, so development needs only Docker and Task.
+  Ollama is the local stand-in for a hosted provider: it is not published on
+  the host, and callers reach it only through proxie (`/v1/upstream/...`), the
+  same path they would use for Anthropic or OpenAI. The pulled model is
+  `smollm2:135m`. A hosted provider is still just a different upstream URL.
 - Local settings live in two gitignored env files, each with a committed
   example: `.env.proxie` (proxie's own settings, loaded into the proxie
   container) and `.env.test` (values for `task request`, including a provider
@@ -356,7 +365,7 @@ milestone is done in the pull request that is linked or currently open.
 - [x] 6. Cache layer: hit/miss, TTL, `X-Proxie-Cache`, bypass, 2xx only
 - [ ] 7. Coalescing for non-streaming requests
 - [x] 8. Admin listener: `/healthz`, `/readyz`, `/metrics`, `/config`, `/tenants`
-- [ ] 9. Streaming: tee, store after clean end, replay, hang-up handling
+- [x] 9. Streaming: tee, store after clean end, replay, hang-up handling
 - [x] 10. Dockerfile and CI/CD (may move earlier, right after milestone 1)
 
 ## Open items

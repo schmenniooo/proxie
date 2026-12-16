@@ -88,6 +88,32 @@ func newServerWithUpstream(t *testing.T, logger *slog.Logger, upstream http.Hand
 	return newServerWithMetrics(t, logger, srv.URL, timeout, maxRequestBytes, nil)
 }
 
+// newStreamEngine returns the engine with stream timeouts and a stored-entry
+// limit. A zero maxEntry uses the default. Stream timeouts of zero keep the
+// single upstream timeout, which is how newServerWithURL behaves.
+func newStreamEngine(t *testing.T, upstream http.Handler, timeout, first, idle time.Duration, maxEntry int64) *gin.Engine {
+	t.Helper()
+	if maxEntry == 0 {
+		maxEntry = defaultMaxEntryBytes
+	}
+	srv := httptest.NewServer(upstream)
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u}})
+	require.NoError(t, err)
+	layer := cache.NewLayer(discard(), newMemCache(), proxy.New(proxy.Options{
+		Timeout:                timeout,
+		StreamFirstByteTimeout: first,
+		StreamIdleTimeout:      idle,
+	}), cache.LayerOptions{
+		TTL:           time.Hour,
+		MaxEntryBytes: maxEntry,
+		KeyHeaders:    config.DefaultKeyHeaders,
+	})
+	return server.New(discard(), a, layer, defaultMaxRequestBytes, server.NewMetrics())
+}
+
 // newServerWithURL returns the engine with tenant "acme" forwarding to
 // rawURL.
 func newServerWithURL(t *testing.T, logger *slog.Logger, rawURL string, timeout time.Duration, maxRequestBytes int64) *gin.Engine {
