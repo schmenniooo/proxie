@@ -270,7 +270,10 @@ func (s *storeOnEOF) Close() error {
 }
 
 func (s *storeOnEOF) store() {
-	if !s.eof || s.failed || s.tooBig {
+	// The caller leaving wins over a clean end. Cancelling the upstream
+	// request can make its handler return, which looks like EOF, and that
+	// partial body must not be stored.
+	if !s.eof || s.failed || s.tooBig || s.ctx.Err() != nil {
 		return
 	}
 	encoded, err := encodeEntry(s.status, s.header, s.buf.Bytes())

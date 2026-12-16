@@ -218,7 +218,7 @@ func TestForwardTimeoutCoversBody(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	_, err = io.ReadAll(resp.Body)
 
-	assert.Error(t, err)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestForwardCallerCancel(t *testing.T) {
@@ -242,6 +242,122 @@ func TestForwardErrorHidesURL(t *testing.T) {
 	assert.NotContains(t, err.Error(), "callersecret")
 	var ue *url.Error
 	assert.NotErrorAs(t, err, &ue)
+}
+
+// streamUpstream answers with an event stream. firstWait is the silence
+// before the first piece and gap the silence between the rest. The waits
+// end early when the request is cancelled.
+func streamUpstream(t *testing.T, contentType string, firstWait, gap time.Duration, pieces ...string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		timer := time.NewTimer(firstWait)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+		for i, piece := range pieces {
+			if i > 0 && gap > 0 {
+				timer.Reset(gap)
+				select {
+				case <-timer.C:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			_, _ = io.WriteString(w, piece)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func streamForwarder(total, first, idle time.Duration) *proxy.Forwarder {
+	return proxy.New(proxy.Options{
+		Timeout:                total,
+		StreamFirstByteTimeout: first,
+		StreamIdleTimeout:      idle,
+	})
+}
+
+func TestForwardStreamFirstByteTimeout(t *testing.T) {
+	srv := streamUpstream(t, "text/event-stream; charset=utf-8", 400*time.Millisecond, 0, "data: hi\n\n")
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(`{}`))
+
+	err := forwardErr(r.Context(), streamForwarder(2*time.Second, 40*time.Millisecond, 2*time.Second), tenantFor(t, srv.URL), r)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotContains(t, err.Error(), srv.URL)
+}
+
+func TestForwardNonStreamIgnoresStreamTimeouts(t *testing.T) {
+	srv := streamUpstream(t, "text/plain", 80*time.Millisecond, 0, "hello")
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/x", strings.NewReader(`{}`))
+
+	status, body := forward(t, streamForwarder(2*time.Second, 30*time.Millisecond, 30*time.Millisecond), tenantFor(t, srv.URL), r)
+
+	assert.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "hello", body)
+}
+
+func TestForwardStreamIdleTimeout(t *testing.T) {
+	srv := streamUpstream(t, "text/event-stream", 0, 400*time.Millisecond, "data: 1\n\n", "data: 2\n\n")
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(`{}`))
+
+	resp, err := streamForwarder(2*time.Second, 2*time.Second, 40*time.Millisecond).Forward(r.Context(), tenantFor(t, srv.URL), r)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	buf, err := io.ReadAll(resp.Body)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, "data: 1\n\n", string(buf))
+}
+
+func TestForwardStreamOutlivesTotalTimeout(t *testing.T) {
+	srv := streamUpstream(t, "Text/Event-Stream", 0, 40*time.Millisecond, "a", "b", "c", "d", "e")
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(`{}`))
+
+	resp, err := streamForwarder(70*time.Millisecond, time.Second, time.Second).Forward(r.Context(), tenantFor(t, srv.URL), r)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	buf, err := io.ReadAll(resp.Body)
+
+	require.NoError(t, err)
+	assert.Equal(t, "abcde", string(buf))
+}
+
+func TestForwardEmptyStream(t *testing.T) {
+	srv := streamUpstream(t, "text/event-stream", 0, 0)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(`{}`))
+
+	status, body := forward(t, streamForwarder(time.Second, time.Second, time.Second), tenantFor(t, srv.URL), r)
+
+	assert.Equal(t, http.StatusOK, status)
+	assert.Empty(t, body)
+}
+
+func TestForwardStreamCallerCancel(t *testing.T) {
+	srv := streamUpstream(t, "text/event-stream", time.Second, 0, "data: x\n\n")
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", strings.NewReader(`{}`))
+
+	err := forwardErr(ctx, streamForwarder(2*time.Second, 2*time.Second, 2*time.Second), tenantFor(t, srv.URL), r)
+
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 func TestForwardReturnsUpstreamStatusAndBody(t *testing.T) {
