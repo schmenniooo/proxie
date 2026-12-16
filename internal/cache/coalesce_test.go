@@ -359,6 +359,44 @@ func TestLayerDoesNotCoalesceStreamsOrBypass(t *testing.T) {
 	}
 }
 
+func TestLayerEventStreamResponseIsNotShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		block := make(chan struct{})
+		release := releaseOnce(block)
+		defer release()
+
+		fwd := &fakeFwd{
+			body:   "data: one\n\n",
+			header: http.Header{"Content-Type": {"text/event-stream"}},
+			block:  block,
+		}
+		l := newLayer(newMapCache(), fwd, cache.LayerOptions{})
+		ten := acme(t, "https://api.anthropic.com")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const n = 2
+		out := make(chan error, n)
+		for range n {
+			go func() {
+				_, err := doTrip(ctx, l, ten, http.MethodPost, "/v1/messages", `{}`, nil, false)
+				out <- err
+			}()
+		}
+
+		synctest.Wait()
+		inFlight := fwd.callCount()
+		release()
+		synctest.Wait()
+
+		require.Equal(t, 1, inFlight, "the response type is not known until the first call returns")
+		require.Equal(t, n, fwd.callCount(), "an event stream is not given to every waiter")
+		for range n {
+			require.NoError(t, <-out)
+		}
+	})
+}
+
 func TestLayerCoalescesNonStreamJSON(t *testing.T) {
 	bodies := []string{
 		`{"stream":false,"model":"m"}`,

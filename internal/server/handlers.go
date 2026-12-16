@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/cache"
@@ -17,28 +18,41 @@ import (
 // proxyHandler serves the request from the cache or the tenant's upstream
 // and copies the response back. Upstream failures become 502, upstream
 // timeouts 504. Errors are logged without the URL, headers or body.
-func proxyHandler(logger *slog.Logger, layer *cache.Layer, maxRequestBytes int64) gin.HandlerFunc {
+func proxyHandler(logger *slog.Logger, layer *cache.Layer, maxRequestBytes int64, m *Metrics) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		start := time.Now()
+		var (
+			tenantName string
+			status     string
+			failed     bool
+		)
+		defer func() { m.Observe(tenantName, status, failed, time.Since(start)) }()
+
 		ctx := c.Request.Context()
 		tenant, ok := TenantFrom(c)
 		if !ok {
 			// Unreachable from outside: requireProxieKey answers 401 for a
 			// missing or unknown key before this handler runs, so a missing
 			// tenant here is a wiring bug, not a bad request.
+			failed = true
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "no tenant"})
 			return
 		}
+		tenantName = tenant.Name
 		body, err := proxy.ReadBody(c.Request, maxRequestBytes)
 		if err != nil {
+			failed = true
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "could not read request body"})
 			return
 		}
 
 		res, err := layer.RoundTrip(ctx, tenant, withoutPrefix(c.Request), body.Bytes, body.Oversize)
+		status = res.Status
 		if res.Status != "" {
 			c.Header(cache.Header, res.Status)
 		}
 		if err != nil {
+			failed = true
 			switch {
 			case errors.Is(err, proxy.ErrInvalidPath):
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid request path"})
@@ -61,6 +75,7 @@ func proxyHandler(logger *slog.Logger, layer *cache.Layer, maxRequestBytes int64
 		defer func() { _ = res.Response.Body.Close() }()
 
 		if err := proxy.WriteResponse(c.Writer, res.Response); err != nil {
+			failed = true
 			logUpstreamError(c, logger, tenant.Name, err)
 			// The status is already sent: cut the connection so the caller
 			// sees a broken response instead of a truncated one that looks

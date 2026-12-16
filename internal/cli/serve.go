@@ -57,7 +57,11 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		logger.Warn("redis unreachable, requests will not be cached until it is back", slog.Any("error", err))
 	}
 
-	fwd := proxy.New(proxy.Options{Timeout: cfg.UpstreamTimeout})
+	fwd := proxy.New(proxy.Options{
+		Timeout:                cfg.UpstreamTimeout,
+		StreamFirstByteTimeout: cfg.StreamFirstByteTimeout,
+		StreamIdleTimeout:      cfg.StreamIdleTimeout,
+	})
 	layer := cache.NewLayer(logger, c, fwd, cache.LayerOptions{
 		TTL:           cfg.CacheTTL,
 		MaxEntryBytes: cfg.MaxEntryBytes,
@@ -65,14 +69,37 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		IgnoreFields:  cfg.IgnoreFields,
 	})
 
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Addr)
+	proxyLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Addr)
 	if err != nil {
 		logger.Error("listen failed", slog.String("addr", cfg.Addr), slog.Any("error", err))
 		return exitCode(1)
 	}
-	logger.Info("listening", slog.String("addr", ln.Addr().String()))
+	adminLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.AdminAddr)
+	if err != nil {
+		_ = proxyLn.Close()
+		logger.Error("listen failed", slog.String("addr", cfg.AdminAddr), slog.Any("error", err))
+		return exitCode(1)
+	}
+	logger.Info("listening",
+		slog.String("addr", proxyLn.Addr().String()),
+		slog.String("admin_addr", adminLn.Addr().String()),
+	)
 
-	if err := server.Run(ctx, ln, server.New(logger, authenticator, layer, cfg.MaxRequestBytes), logger, cfg.ShutdownTimeout); err != nil {
+	adminToken, err := auth.NewAdminToken(cfg.AdminAPIToken)
+	if err != nil {
+		return fmt.Errorf("invalid configuration:\n%w", err)
+	}
+	metrics := server.NewMetrics()
+	if err := server.RunAll(ctx, []server.Endpoint{
+		{Listener: proxyLn, Handler: server.New(logger, authenticator, layer, cfg.MaxRequestBytes, metrics)},
+		{Listener: adminLn, Handler: server.NewAdmin(logger, server.AdminOptions{
+			Config:       cfg,
+			Token:        adminToken,
+			Pinger:       c,
+			RedisTimeout: cfg.RedisTimeout,
+			Metrics:      metrics,
+		})},
+	}, logger, cfg.ShutdownTimeout); err != nil {
 		logger.Error("server stopped with error", slog.Any("error", err))
 		return exitCode(1)
 	}

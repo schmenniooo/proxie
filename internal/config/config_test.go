@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"maps"
 	"net/url"
@@ -18,9 +19,10 @@ import (
 
 // base holds the required variables every test starts from.
 var base = map[string]string{
-	"PROXIE_UPSTREAM_URL": "https://api.example.com",
-	"PROXIE_REDIS_URL":    "redis://localhost:6379",
-	"PROXIE_API_KEY_ACME": "acme-key",
+	"PROXIE_UPSTREAM_URL":    "https://api.example.com",
+	"PROXIE_REDIS_URL":       "redis://localhost:6379",
+	"PROXIE_API_KEY_ACME":    "acme-key",
+	"PROXIE_ADMIN_API_TOKEN": "admin-token",
 }
 
 // load sets the base variables plus overrides in the process environment
@@ -76,6 +78,7 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, int64(10<<20), cfg.MaxEntryBytes)
 	assert.Equal(t, ":8080", cfg.Addr)
 	assert.Equal(t, ":9090", cfg.AdminAddr)
+	assert.Equal(t, "admin-token", cfg.AdminAPIToken)
 	assert.Equal(t, 120*time.Second, cfg.UpstreamTimeout)
 	assert.Equal(t, 30*time.Second, cfg.StreamFirstByteTimeout)
 	assert.Equal(t, 30*time.Second, cfg.StreamIdleTimeout)
@@ -218,23 +221,72 @@ func TestLoadDoesNotShareDefaultKeyHeaders(t *testing.T) {
 
 func TestConfigLogValueMasksSecrets(t *testing.T) {
 	cfg, err := load(t, map[string]string{
-		"PROXIE_UPSTREAM_URL":   "https://user:upstreamsecret@api.example.com/v1?key=querysecret",
-		"PROXIE_REDIS_URL":      "redis://user:urlsecret@cache:6379",
-		"PROXIE_REDIS_PASSWORD": "envsecret",
-		"PROXIE_API_KEY_ACME":   "keysecret1,keysecret2",
+		"PROXIE_UPSTREAM_URL":    "https://user:upstreamsecret@api.example.com/v1?key=querysecret",
+		"PROXIE_REDIS_URL":       "redis://user:urlsecret@cache:6379",
+		"PROXIE_REDIS_PASSWORD":  "envsecret",
+		"PROXIE_API_KEY_ACME":    "keysecret1,keysecret2",
+		"PROXIE_ADMIN_API_TOKEN": "admintokensecret",
 	}, nil)
 	require.NoError(t, err)
 
 	var buf bytes.Buffer
 	slog.New(slog.NewJSONHandler(&buf, nil)).Info("config", "config", cfg)
 
-	for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret"} {
+	for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret", "admintokensecret"} {
 		assert.NotContains(t, buf.String(), secret)
 	}
 	assert.Contains(t, buf.String(), "api.example.com/v1")
 	assert.Contains(t, buf.String(), `"redis_password_set":true`)
+	assert.Contains(t, buf.String(), `"admin_api_token_set":true`)
 	assert.Contains(t, buf.String(), `"tenants":{"acme":{"keys":2,`)
 	assert.Contains(t, buf.String(), "cache:6379")
+}
+
+func TestWriteMaskedJSONHidesSecrets(t *testing.T) {
+	cfg, err := load(t, map[string]string{
+		"PROXIE_UPSTREAM_URL":    "https://user:upstreamsecret@api.example.com/v1?key=querysecret",
+		"PROXIE_REDIS_URL":       "redis://user:urlsecret@cache:6379",
+		"PROXIE_REDIS_PASSWORD":  "envsecret",
+		"PROXIE_API_KEY_ACME":    "keysecret1,keysecret2",
+		"PROXIE_ADMIN_API_TOKEN": "admintokensecret",
+	}, nil)
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	require.NoError(t, cfg.WriteMaskedJSON(&buf))
+
+	for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret", "admintokensecret"} {
+		assert.NotContains(t, buf.String(), secret)
+	}
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &got))
+	assert.Equal(t, "1h0m0s", got["cache_ttl"])
+	assert.True(t, got["redis_password_set"].(bool))
+	assert.True(t, got["admin_api_token_set"].(bool))
+	assert.InDelta(t, 10485760, got["max_request_bytes"], 0)
+	tenants, ok := got["tenants"].(map[string]any)
+	require.True(t, ok)
+	acme, ok := tenants["acme"].(map[string]any)
+	require.True(t, ok)
+	assert.InDelta(t, 2, acme["keys"], 0)
+	assert.Contains(t, acme["upstream_url"], "api.example.com/v1")
+	assert.NotContains(t, acme["upstream_url"], "querysecret")
+}
+
+func TestLoadRequiresAdminToken(t *testing.T) {
+	for _, token := range []string{"", "  "} {
+		_, err := load(t, map[string]string{"PROXIE_ADMIN_API_TOKEN": token}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "PROXIE_ADMIN_API_TOKEN: required")
+	}
+}
+
+func TestLoadRejectsAdminTokenThatIsATenantKey(t *testing.T) {
+	_, err := load(t, map[string]string{"PROXIE_ADMIN_API_TOKEN": "acme-key"}, nil)
+	require.Error(t, err)
+
+	assert.Contains(t, err.Error(), `PROXIE_ADMIN_API_TOKEN: must not be a key of tenant "acme"`)
+	assert.NotContains(t, err.Error(), "acme-key")
 }
 
 func TestConfigLogValueShowsReadableDurations(t *testing.T) {

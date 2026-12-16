@@ -544,6 +544,51 @@ func TestLayerDoesNotStoreAPartialBody(t *testing.T) {
 	})
 }
 
+// eofAfterCancel yields one byte, then cancels ctx and reports a clean end.
+// That is the race where the caller is already gone and the upstream finishes
+// only because its request was cancelled.
+type eofAfterCancel struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	n      int
+}
+
+func (e *eofAfterCancel) Read(p []byte) (int, error) {
+	if e.n == 0 {
+		e.n++
+		p[0] = 'a'
+		return 1, nil
+	}
+	e.cancel()
+	return 0, io.EOF
+}
+
+func (e *eofAfterCancel) Close() error { return nil }
+
+func TestLayerDoesNotStoreWhenCallerLeavesAsStreamEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	c := newMapCache()
+	fwd := &fakeFwd{
+		header: http.Header{"Content-Type": {"text/event-stream"}},
+		reader: func() io.ReadCloser { return &eofAfterCancel{ctx: ctx, cancel: cancel} },
+	}
+	l := newLayer(c, fwd, cache.LayerOptions{})
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://proxie/v1/messages", strings.NewReader(`{}`))
+	u, err := url.ParseRequestURI("/v1/messages")
+	require.NoError(t, err)
+	req.URL = u
+
+	res, err := l.RoundTrip(ctx, acme(t, "https://api.anthropic.com"), req, []byte(`{}`), false)
+	require.NoError(t, err)
+	body, err := io.ReadAll(res.Response.Body)
+	require.NoError(t, err)
+	require.NoError(t, res.Response.Body.Close())
+
+	assert.Equal(t, "a", string(body))
+	assert.Equal(t, cache.Miss, res.Status)
+	assert.Equal(t, 0, c.count())
+}
+
 func TestLayerInvalidPathDoesNotForward(t *testing.T) {
 	fwd := &fakeFwd{body: "ok"}
 	l := newLayer(newMapCache(), fwd, cache.LayerOptions{})

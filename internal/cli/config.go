@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,14 +22,11 @@ func (c *ConfigCmd) Run(cfg *config.Config, stdout io.Writer) error {
 	if err := cfg.Complete(os.Environ()); err != nil {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
-	v := cfg.LogValue()
 	if c.JSON {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(toJSON(v))
+		return cfg.WriteMaskedJSON(stdout)
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	writeText(tw, "", v)
+	writeText(tw, "", cfg.LogValue())
 	return tw.Flush()
 }
 
@@ -56,21 +52,4 @@ func textValue(v slog.Value) string {
 		return strings.Join(list, ",")
 	}
 	return v.String()
-}
-
-// toJSON converts v into values encoding/json can marshal.
-func toJSON(v slog.Value) any {
-	v = v.Resolve()
-	switch v.Kind() {
-	case slog.KindGroup:
-		m := map[string]any{}
-		for _, a := range v.Group() {
-			m[a.Key] = toJSON(a.Value)
-		}
-		return m
-	case slog.KindBool, slog.KindInt64, slog.KindUint64, slog.KindFloat64, slog.KindAny:
-		return v.Any()
-	default:
-		return v.String()
-	}
 }

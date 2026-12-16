@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,6 +54,7 @@ func TestProxyForwardsRequest(t *testing.T) {
 	w := httptest.NewRecorder()
 	req := newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages?x=1", `{"model":"m"}`)
 	req.Header.Set("Authorization", "Bearer provider-key")
+	req.Header.Set(auth.AdminHeader, "admin-secret")
 
 	newServerWithUpstream(t, discard(), c.handler(http.StatusCreated, `{"id":"1"}`), defaultTimeout, defaultMaxRequestBytes).
 		ServeHTTP(w, req)
@@ -64,6 +66,7 @@ func TestProxyForwardsRequest(t *testing.T) {
 	assert.JSONEq(t, `{"model":"m"}`, c.body)
 	assert.Equal(t, "Bearer provider-key", c.header.Get("Authorization"))
 	assert.Empty(t, c.header.Values(auth.Header))
+	assert.Empty(t, c.header.Values(auth.AdminHeader))
 	assert.Equal(t, http.StatusCreated, w.Code)
 	assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
 	assert.Equal(t, "r1", w.Header().Get("X-Request-Id"))
@@ -315,4 +318,305 @@ func TestProxyDoesNotCacheUpstreamErrorOrGet(t *testing.T) {
 		}
 		assert.Equal(t, 2, calls)
 	})
+}
+
+func TestProxyFlushesStreamPieces(t *testing.T) {
+	release := make(chan struct{})
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: one\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: two\n\n")
+	})
+	proxie := httptest.NewServer(newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0))
+	t.Cleanup(proxie.Close)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, proxie.URL+"/v1/upstream/v1/messages", strings.NewReader(`{"stream":true}`))
+	require.NoError(t, err)
+	req.Header.Set(auth.Header, testKey)
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	got := make([]byte, len("data: one\n\n"))
+	readDone := make(chan error, 1)
+	go func() {
+		_, readErr := io.ReadFull(resp.Body, got)
+		readDone <- readErr
+	}()
+	select {
+	case err := <-readDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("first piece was not delivered while the upstream held the rest")
+	}
+	close(release)
+
+	rest, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "data: one\n\n", string(got))
+	assert.Equal(t, "data: two\n\n", string(rest))
+	assert.Equal(t, cache.Miss, resp.Header.Get(cache.Header))
+}
+
+func TestProxyReplaysStreamWithoutOriginalTiming(t *testing.T) {
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: 1\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(300 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: 2\n\n")
+	})
+	engine := newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0)
+	for i, want := range []string{cache.Miss, cache.Hit} {
+		w := httptest.NewRecorder()
+		start := time.Now()
+
+		engine.ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"stream":true}`))
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, want, w.Header().Get(cache.Header))
+		assert.Equal(t, "text/event-stream", w.Header().Get("Content-Type"))
+		assert.Equal(t, "data: 1\n\ndata: 2\n\n", w.Body.String())
+		if i == 0 {
+			assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond)
+		} else {
+			assert.Less(t, time.Since(start), 150*time.Millisecond)
+		}
+	}
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+func TestProxyStreamFirstByteTimeoutIs504(t *testing.T) {
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "Text/Event-Stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-time.After(400 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: late\n\n")
+	})
+	engine := newStreamEngine(t, upstream, 2*time.Second, 40*time.Millisecond, 2*time.Second, 0)
+	for range 2 {
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"stream":true}`))
+
+		assert.Equal(t, http.StatusGatewayTimeout, w.Code)
+		assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
+		assert.JSONEq(t, `{"error":"upstream timeout"}`, w.Body.String())
+	}
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestProxyStreamIdleTimeoutIsNotCached(t *testing.T) {
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: 1\n\n")
+		w.(http.Flusher).Flush()
+		if n == 1 {
+			select {
+			case <-time.After(400 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = io.WriteString(w, "data: 2\n\n")
+	})
+	engine := newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 40*time.Millisecond, 0)
+	proxie := httptest.NewServer(engine)
+	t.Cleanup(proxie.Close)
+	send := func() (string, string, error) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, proxie.URL+"/v1/upstream/v1/messages", strings.NewReader(`{"stream":true}`))
+		require.NoError(t, err)
+		req.Header.Set(auth.Header, testKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return "", "", err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, err := io.ReadAll(resp.Body)
+		return resp.Header.Get(cache.Header), string(b), err
+	}
+
+	status, body, err := send()
+	require.Error(t, err)
+	assert.Equal(t, cache.Miss, status)
+	assert.Equal(t, "data: 1\n\n", body)
+
+	status, body, err = send()
+	require.NoError(t, err)
+	assert.Equal(t, cache.Miss, status)
+	assert.Equal(t, "data: 1\n\ndata: 2\n\n", body)
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestProxyHangUpCancelsUpstreamAndSkipsCache(t *testing.T) {
+	var calls atomic.Int32
+	cancelled := make(chan struct{})
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n > 1 {
+			_, _ = io.WriteString(w, "data: again\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, "data: 1\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			close(cancelled)
+		case <-time.After(2 * time.Second):
+		}
+	})
+	proxie := httptest.NewServer(newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0))
+	t.Cleanup(proxie.Close)
+	ctx, cancel := context.WithCancel(t.Context())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxie.URL+"/v1/upstream/v1/messages", strings.NewReader(`{"stream":true}`))
+	require.NoError(t, err)
+	req.Header.Set(auth.Header, testKey)
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	buf := make([]byte, len("data: 1\n\n"))
+	_, err = io.ReadFull(resp.Body, buf)
+	require.NoError(t, err)
+	cancel()
+	_ = resp.Body.Close()
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request was not cancelled")
+	}
+
+	req2, err := http.NewRequestWithContext(t.Context(), http.MethodPost, proxie.URL+"/v1/upstream/v1/messages", strings.NewReader(`{"stream":true}`))
+	require.NoError(t, err)
+	req2.Header.Set(auth.Header, testKey)
+	resp2, err := http.DefaultClient.Do(req2)
+	require.NoError(t, err)
+	defer func() { _ = resp2.Body.Close() }()
+	b, err := io.ReadAll(resp2.Body)
+	require.NoError(t, err)
+	assert.Equal(t, cache.Miss, resp2.Header.Get(cache.Header))
+	assert.Equal(t, "data: again\n\n", string(b))
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestProxyBrokenStreamIsNotCached(t *testing.T) {
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: partial\n\n")
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	proxie := httptest.NewServer(newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0))
+	t.Cleanup(proxie.Close)
+	for range 2 {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, proxie.URL+"/v1/upstream/v1/messages", strings.NewReader(`{"stream":true}`))
+		require.NoError(t, err)
+		req.Header.Set(auth.Header, testKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_, err = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+		require.Error(t, err)
+	}
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestProxyOversizedStreamIsNotStored(t *testing.T) {
+	body := strings.Repeat("x", 200)
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, body)
+	})
+	engine := newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 32)
+	for range 2 {
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"stream":true}`))
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
+		assert.Equal(t, body, w.Body.String())
+	}
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestProxyDoesNotCacheNon2xxStream(t *testing.T) {
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "data: no\n\n")
+	})
+	engine := newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0)
+	for range 2 {
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"stream":true}`))
+
+		assert.Equal(t, http.StatusBadGateway, w.Code)
+		assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
+		assert.Equal(t, "data: no\n\n", w.Body.String())
+	}
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestProxyLongStreamOutlivesUpstreamTimeout(t *testing.T) {
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, piece := range []string{"a", "b", "c", "d", "e"} {
+			_, _ = io.WriteString(w, piece)
+			w.(http.Flusher).Flush()
+			time.Sleep(40 * time.Millisecond)
+		}
+	})
+	proxie := httptest.NewServer(newStreamEngine(t, upstream, 70*time.Millisecond, time.Second, time.Second, 0))
+	t.Cleanup(proxie.Close)
+	send := func() (int, string, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, proxie.URL+"/v1/upstream/v1/messages", strings.NewReader(`{"stream":true}`))
+		require.NoError(t, err)
+		req.Header.Set(auth.Header, testKey)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		b, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, resp.Header.Get(cache.Header), string(b)
+	}
+
+	code, status, body := send()
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, cache.Miss, status)
+	assert.Equal(t, "abcde", body)
+
+	code, status, body = send()
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, cache.Hit, status)
+	assert.Equal(t, "abcde", body)
+	assert.Equal(t, int32(1), calls.Load())
 }

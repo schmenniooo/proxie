@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"sync"
 
 	"github.com/schmenniooo/proxie/internal/config"
 )
@@ -66,6 +68,9 @@ func (l *Layer) coalesce(ctx context.Context, tenant config.Tenant, r *http.Requ
 		if res.Err != nil {
 			return Outcome{Status: Miss}, res.Err
 		}
+		if handoff, ok := res.Val.(*streamHandoff); ok {
+			return l.finishStream(ctx, tenant, r, key, handoff)
+		}
 		shared, ok := res.Val.(sharedResponse)
 		if !ok {
 			return Outcome{Status: Miss}, errors.New("coalesced upstream result is missing")
@@ -73,6 +78,21 @@ func (l *Layer) coalesce(ctx context.Context, tenant config.Tenant, r *http.Requ
 		// The caller writes this response and closes its body.
 		return Outcome{Response: shared.replay(), Status: Miss}, nil //nolint:bodyclose // caller closes
 	}
+}
+
+// finishStream gives the live event stream to one caller. The others each
+// make their own upstream call: a stream is not a result that can be copied
+// out to every waiter.
+func (l *Layer) finishStream(ctx context.Context, tenant config.Tenant, r *http.Request, key string, handoff *streamHandoff) (Outcome, error) {
+	if err := ctx.Err(); err != nil {
+		return Outcome{Status: Miss}, err
+	}
+	resp, ok := handoff.take() //nolint:bodyclose // caller closes the taken body
+	if ok {
+		l.capture(ctx, tenant, r, key, resp)
+		return Outcome{Response: resp, Status: Miss}, nil
+	}
+	return l.forwardMiss(ctx, tenant, r, key)
 }
 
 // share performs the single upstream call for a flight. It reads the body
@@ -85,6 +105,12 @@ func (l *Layer) share(tenant config.Tenant, r *http.Request, key string) (any, e
 	}
 	if resp.Body == nil {
 		resp.Body = http.NoBody
+	}
+	// A stream is detected from the response, which is too late to have
+	// skipped the flight. Hand the live body to one caller instead of
+	// buffering it: buffering would hold every piece back until the end.
+	if eventStream(resp.Header) {
+		return &streamHandoff{resp: resp}, nil //nolint:bodyclose // finishStream's caller closes
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -135,6 +161,32 @@ func requestForFlight(ctx context.Context, r *http.Request, body []byte) *http.R
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
 	return out
+}
+
+// streamHandoff is one live event-stream response. take gives it to a
+// single caller; everyone else must open their own stream.
+type streamHandoff struct {
+	once sync.Once
+	resp *http.Response
+}
+
+func (h *streamHandoff) take() (*http.Response, bool) {
+	var resp *http.Response
+	h.once.Do(func() {
+		resp = h.resp
+		h.resp = nil
+	})
+	return resp, resp != nil
+}
+
+// eventStream reports whether h is an event stream. Parameters such as
+// charset are ignored, and the match is case-insensitive.
+func eventStream(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	media, _, err := mime.ParseMediaType(h.Get("Content-Type"))
+	return err == nil && media == "text/event-stream"
 }
 
 // streamingRequest reports whether body is JSON with a top-level stream

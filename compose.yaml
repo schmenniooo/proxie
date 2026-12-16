@@ -1,7 +1,14 @@
 # Local development. Use the Taskfile (`task test`, `task lint`, `task run`)
 # instead of calling compose directly.
+#
+# `task run` starts Redis, Ollama, and proxie. Ollama is the local stand-in
+# for a hosted provider (Anthropic, OpenAI): it is not published on the host,
+# and callers reach it only through proxie, the same way they would reach a
+# hosted provider. The model is pulled once into the ollama volume.
 
 name: proxie
+
+x-ollama: &ollama-image ollama/ollama:0.40.22
 
 x-go-tool: &go-tool
   working_dir: /src
@@ -49,6 +56,36 @@ services:
       timeout: 2s
       retries: 10
 
+  # Local provider. Listens on the compose network only, so a request has to
+  # come through proxie (http://proxie:8080/v1/upstream/...).
+  ollama:
+    image: *ollama-image
+    environment:
+      # One small model, one slot. Enough for local calls on CPU.
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_KEEP_ALIVE: "10m"
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  # Pulls the model the local test request uses (.env.test.example). Exits
+  # when the model is in the volume, and proxie waits for that.
+  ollama-pull:
+    image: *ollama-image
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/ollama", "pull", "smollm2:135m"]
+    restart: "no"
+
   proxie:
     build:
       context: .
@@ -56,6 +93,8 @@ services:
       args:
         VERSION: ${PROXIE_VERSION:-dev}
         COMMIT: ${PROXIE_COMMIT:-unknown}
+    # The admin port (PROXIE_ADMIN_ADDR, default :9090) is not published.
+    # Requests need PROXIE_ADMIN_API_TOKEN.
     ports:
       - "${PROXIE_PORT:-8080}:8080"
     # proxie's own settings only (see .env.proxie.example).
@@ -65,10 +104,17 @@ services:
     environment:
       PROXIE_REDIS_URL: redis://redis:6379
       PROXIE_ADDR: ":8080"
+      # Ollama unless .env.proxie sets a hosted base URL (Task loads that
+      # file into this interpolation). The hostname is the compose service.
+      PROXIE_UPSTREAM_URL: ${PROXIE_UPSTREAM_URL:-http://ollama:11434}
+      PROXIE_API_KEY_DEV: ${PROXIE_API_KEY_DEV:-change-me}
     depends_on:
       redis:
         condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
 
 volumes:
   go-mod:
   go-cache:
+  ollama:

@@ -45,7 +45,7 @@ tasks:
       - docker compose exec proxie {{.CLI_ARGS}}
 
   run:
-    desc: Run proxie and Redis in the background (settings from .env.proxie, copy .env.proxie.example)
+    desc: Run proxie, Redis, and Ollama in the background (settings from .env.proxie, copy .env.proxie.example)
     cmds:
       - docker compose up --build -d proxie
 

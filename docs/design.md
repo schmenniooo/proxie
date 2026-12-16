@@ -75,9 +75,14 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
   nothing; the access log records `408`. If the upstream fails after the
   status was sent, the caller's connection is cut, so a truncated body never
   looks complete. Logs carry the tenant and path, never the upstream URL.
-- `PROXIE_UPSTREAM_TIMEOUT` covers the whole exchange, including reading the
-  response body. Until streaming (milestone 9) it also applies to streams, so
-  a stream longer than the timeout is cut.
+- `PROXIE_UPSTREAM_TIMEOUT` covers a non-streaming exchange, including reading
+  the response body. A response with `Content-Type: text/event-stream` is a
+  stream: `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` bounds the wait for the first
+  piece, from the start of the request, and `PROXIE_STREAM_IDLE_TIMEOUT`
+  bounds the silence between pieces. A stream that keeps producing pieces is
+  not cut by the non-streaming timeout. The status is unknown until the
+  response headers arrive, so a non-stream may use the whole non-streaming
+  timeout to produce them.
 
 ## Tenancy and auth
 
@@ -94,8 +99,16 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
   never compared. A missing, unknown or repeated `X-Proxie-Key` gets `401`.
   Building the map also catches keys shared between tenants.
 - Every route on the proxy port needs a key, unknown paths included, so
-  callers without a key learn nothing about the routes. `/healthz` lives on
-  the admin port and stays open.
+  callers without a key learn nothing about the routes. `/healthz`,
+  `/readyz`, `/metrics`, `/config` and `/tenants` live on the admin port.
+  They need `X-Proxie-Admin-Token`, not a tenant key. Unknown paths there
+  need the token too.
+- `PROXIE_ADMIN_API_TOKEN` is that token. It is environment only, like
+  tenant keys, and it sits above the tenants: one token reads every
+  tenant (config, the tenant list, metrics). It is not itself a tenant.
+  Startup fails if it is missing or if it equals a tenant key. A request
+  hashes it once and compares the hash, so the raw token is never compared
+  and never logged.
 - Keys are only ever read from the environment. There is no flag and no
   global key: every caller authenticates as a tenant.
 - One upstream URL per tenant: `PROXIE_UPSTREAM_URL_<TENANT>=<url>`, same
@@ -173,8 +186,10 @@ never share an entry.
   read it.
 - If the shared call fails, all waiting callers get that error. There is no
   automatic retry.
-- Streaming requests are not coalesced. A streaming request is a JSON body
-  with a top-level `stream` value of true; each one is forwarded on its own.
+- Streaming requests are not coalesced. A request whose JSON body has a
+  top-level `stream` value of true is forwarded on its own. A response of
+  `Content-Type: text/event-stream` is not shared either: one caller keeps
+  that live response, and any other waiter makes its own upstream call.
 - Known limitation: coalescing is per process. With N replicas, identical
   simultaneous requests can reach the upstream up to N times. A Redis lock
   could fix this later.
@@ -211,8 +226,8 @@ The config struct is also the flag set of the CLI (Kong struct tags): every
 variable below except the per-tenant ones has a flag of the same name in
 kebab case (`PROXIE_CACHE_TTL` is `--cache-ttl`, `PROXIE_LOG_FILE` is
 `--log-file`). A flag wins over its variable, which wins over the default.
-Tenant keys and per-tenant upstream URLs are env only: their names carry the
-tenant, and keys on a command line would show up in the process list.
+Tenant keys, per-tenant upstream URLs and `PROXIE_ADMIN_API_TOKEN` are env
+only: a secret on a command line would show up in the process list.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
@@ -227,7 +242,8 @@ tenant, and keys on a command line would show up in the process list.
 | `PROXIE_MAX_REQUEST_BYTES` | Max request body | `10485760` |
 | `PROXIE_MAX_ENTRY_BYTES` | Max stored response | `10485760` |
 | `PROXIE_ADDR` | Proxy listen address | `:8080` |
-| `PROXIE_ADMIN_ADDR` | Admin listen address (`/healthz`, `/metrics`) | `:9090` |
+| `PROXIE_ADMIN_API_TOKEN` | Admin listener token, sent as `X-Proxie-Admin-Token`. Not a tenant key: it authorizes every admin endpoint. Env only | required |
+| `PROXIE_ADMIN_ADDR` | Admin listen address. Read-only; do not expose it publicly | `:9090` |
 | `PROXIE_UPSTREAM_TIMEOUT` | Upstream, non-streaming, total | `120s` |
 | `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` | Upstream, streaming, time to first piece | `30s` |
 | `PROXIE_STREAM_IDLE_TIMEOUT` | Upstream, streaming, max silence between pieces | `30s` |
@@ -261,10 +277,11 @@ No command prints prompts, bodies or keys.
 
 ## Shutdown
 
-On SIGINT or SIGTERM proxie stops accepting connections and gives in-flight
-requests up to `PROXIE_SHUTDOWN_TIMEOUT` to finish, then closes the rest. The
-default of 25s fits inside the 30s grace period of Kubernetes and ECS. A
-second signal stops the process at once.
+On SIGINT or SIGTERM proxie stops accepting connections on the proxy and
+admin listeners and gives in-flight requests up to `PROXIE_SHUTDOWN_TIMEOUT`
+to finish, then closes the rest. The default of 25s fits inside the 30s
+grace period of Kubernetes and ECS. A second signal stops the process at
+once. One listener dying stops the other as well.
 
 ## Observability
 
@@ -275,10 +292,29 @@ second signal stops the process at once.
   `PROXIE_LOG_FILE` set they also go to a file that proxie rotates by size
   itself, for VMs where an agent (for example the CloudWatch agent) tails it.
   Rotation renames the file, which tailing agents handle reliably.
-- Prometheus metrics on the admin port, scrapable by Grafana or CloudWatch.
-  Metrics carry a `tenant` label (hits, misses, bypasses, errors, latency).
-  Many tenants would inflate label cardinality.
-- `/healthz` is unauthenticated and lives on the admin port.
+- The admin listener (`PROXIE_ADMIN_ADDR`, default `:9090`) is a second
+  port, never the proxy port. It is read-only. Every request, including an
+  unknown path, needs `X-Proxie-Admin-Token`
+  (`PROXIE_ADMIN_API_TOKEN`). A tenant key does not work there, and the
+  admin token does not work on the proxy port. The header is removed
+  before the handler runs and is never logged or returned. Do not publish
+  the port: bind it to localhost or a private interface and scrape it from
+  inside the network. The local compose file does not map the port. Its
+  engine uses the same access log and recovery middleware as the proxy.
+  Nothing it returns or logs contains keys, key hashes, passwords, prompts,
+  bodies or query strings. The same paths on the proxy port are ordinary
+  routes and still require a tenant key.
+
+| Endpoint | Response |
+| --- | --- |
+| `GET /healthz` | Liveness. `200` `{"status":"ok"}` while the process serves requests. No dependency checks, so a Redis outage does not fail the probe and restart proxie. |
+| `GET /readyz` | Readiness. Pings Redis within `PROXIE_REDIS_TIMEOUT`. `200` `{"status":"ok","redis":"up"}` when Redis answers, and `200` `{"status":"degraded","redis":"down"}` when it does not. proxie fails open, so a Redis outage must not take every replica out of the load balancer. A failed ping is logged as a warning without the error text, which can repeat the Redis URL. |
+| `GET /metrics` | Prometheus text, scrapable by Grafana or CloudWatch. Counters `proxie_cache_hits_total`, `proxie_cache_misses_total`, `proxie_cache_bypasses_total` and `proxie_errors_total`, plus histogram `proxie_request_duration_seconds`, each with a `tenant` label. `proxie_errors_total` counts requests proxie failed itself (it could not read, forward or write the response), not an upstream HTTP status that was forwarded. Go runtime and process metrics are on the same scrape. Many tenants inflate the `tenant` label. |
+| `GET /config` | The resolved config as JSON, secrets masked. The same document as `proxie config --json` (`Config.WriteMaskedJSON`, built from `Config.LogValue`). |
+| `GET /tenants` | One object per tenant, sorted by name: `name`, `keys` (the count) and `upstream_url` (password and query removed via `config.RedactURL`). Never the keys or their hashes. |
+
+Write endpoints (cache purge, config reload, log level) are out of scope.
+They would need an audit log.
 
 ## Package layout
 
@@ -287,13 +323,14 @@ cmd/proxie/        main.go, signal handling, hands off to internal/cli
 internal/cli/      Kong root command and the serve, doctor, config, version commands
 internal/doctor/   doctor checks and their table/JSON output
 internal/server/   engine setup (server.go), routes (routes.go), handlers (handlers.go),
-                   middleware (middleware.go), serve and shutdown (run.go)
+                   admin handlers (admin.go), middleware (middleware.go), metrics (metrics.go),
+                   serve and shutdown (run.go)
 internal/config/   config struct (env vars and flags), validation, tenants
 internal/logging/  slog setup, stdout plus optional rotated file
 internal/keygen/   canonicalization and cache key building
 internal/cache/    Cache interface and Redis implementation, hit/miss flow, coalescing
 internal/proxy/    reverse proxy to the tenant's upstream
-internal/auth/     proxie key check and tenant lookup (tenants are loaded in config)
+internal/auth/     proxie key check, admin token check and tenant lookup (tenants are loaded in config)
 ```
 
 Handlers are the starting point of business logic. `server.go` only builds the
@@ -303,7 +340,11 @@ exactly one `_test.go` next to it.
 ## Delivery
 
 - Multi-stage Dockerfile. Docker Compose (`compose.yaml`) runs tests, lint and a
-  local proxie with Redis, so development needs only Docker and Task.
+  local proxie with Redis and Ollama, so development needs only Docker and Task.
+  Ollama is the local stand-in for a hosted provider: it is not published on
+  the host, and callers reach it only through proxie (`/v1/upstream/...`), the
+  same path they would use for Anthropic or OpenAI. The pulled model is
+  `smollm2:135m`. A hosted provider is still just a different upstream URL.
 - Local settings live in two gitignored env files, each with a committed
   example: `.env.proxie` (proxie's own settings, loaded into the proxie
   container) and `.env.test` (values for `task request`, including a provider
@@ -328,8 +369,8 @@ milestone is done in the pull request that is linked or currently open.
 - [x] 5. Proxy core: reverse proxy, non-streaming, timeouts, body limit
 - [x] 6. Cache layer: hit/miss, TTL, `X-Proxie-Cache`, bypass, 2xx only
 - [x] 7. Coalescing for non-streaming requests
-- [ ] 8. Metrics and health endpoints on the admin port
-- [ ] 9. Streaming: tee, store after clean end, replay, hang-up handling
+- [x] 8. Admin listener: `/healthz`, `/readyz`, `/metrics`, `/config`, `/tenants`
+- [x] 9. Streaming: tee, store after clean end, replay, hang-up handling
 - [x] 10. Dockerfile and CI/CD (may move earlier, right after milestone 1)
 
 ## Open items
@@ -339,3 +380,5 @@ milestone is done in the pull request that is linked or currently open.
 - Opt-in to finish abandoned streams.
 - Changing tenants or their upstream URLs without a restart (management API,
   audit log of changes).
+- Admin write endpoints (cache purge, runtime config reload, log level)
+  and an audit log of those calls.

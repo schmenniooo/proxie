@@ -101,6 +101,50 @@ func TestRunReturnsErrorWhenShutdownTimesOut(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
+func TestRunAllFinishesInFlightRequestsOnBothListeners(t *testing.T) {
+	first, second := listen(t), listen(t)
+	arrived, release := make(chan struct{}, 2), make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- server.RunAll(ctx, []server.Endpoint{
+			{Listener: first, Handler: slowHandler(arrived, release)},
+			{Listener: second, Handler: slowHandler(arrived, release)},
+		}, slog.New(slog.DiscardHandler), 5*time.Second)
+	}()
+
+	bodies := make(chan string, 2)
+	for _, ln := range []net.Listener{first, second} {
+		go func() {
+			body, err := get(t.Context(), "http://"+ln.Addr().String())
+			assert.NoError(t, err)
+			bodies <- body
+		}()
+	}
+	<-arrived
+	<-arrived
+	cancel()
+	close(release)
+
+	assert.Equal(t, "done", <-bodies)
+	assert.Equal(t, "done", <-bodies)
+	require.NoError(t, <-runErr)
+}
+
+func TestRunAllStopsTheOtherWhenOneListenerFails(t *testing.T) {
+	healthy, dead := listen(t), listen(t)
+	require.NoError(t, dead.Close())
+
+	err := server.RunAll(t.Context(), []server.Endpoint{
+		{Listener: healthy, Handler: http.NotFoundHandler()},
+		{Listener: dead, Handler: http.NotFoundHandler()},
+	}, slog.New(slog.DiscardHandler), 200*time.Millisecond)
+
+	require.Error(t, err)
+	_, getErr := get(t.Context(), "http://"+healthy.Addr().String())
+	assert.Error(t, getErr)
+}
+
 func TestRunReturnsErrorWhenListenerFails(t *testing.T) {
 	ln := listen(t)
 	require.NoError(t, ln.Close())

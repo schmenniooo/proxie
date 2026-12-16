@@ -37,19 +37,21 @@ func TestConfigJSON(t *testing.T) {
 
 func TestConfigMasksSecrets(t *testing.T) {
 	setEnv(t, map[string]string{
-		"PROXIE_UPSTREAM_URL":   "https://user:upstreamsecret@api.example.com/v1?key=querysecret",
-		"PROXIE_REDIS_URL":      "redis://user:urlsecret@cache:6379",
-		"PROXIE_REDIS_PASSWORD": "envsecret",
-		"PROXIE_API_KEY_ACME":   "keysecret1,keysecret2",
+		"PROXIE_UPSTREAM_URL":    "https://user:upstreamsecret@api.example.com/v1?key=querysecret",
+		"PROXIE_REDIS_URL":       "redis://user:urlsecret@cache:6379",
+		"PROXIE_REDIS_PASSWORD":  "envsecret",
+		"PROXIE_API_KEY_ACME":    "keysecret1,keysecret2",
+		"PROXIE_ADMIN_API_TOKEN": "admintokensecret",
 	})
 
 	for _, args := range [][]string{{"config"}, {"config", "--json"}} {
 		code, stdout, _ := run(t.Context(), args...)
 
 		assert.Equal(t, 0, code)
-		for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret"} {
+		for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret", "admintokensecret"} {
 			assert.NotContains(t, stdout, secret)
 		}
+		assert.Contains(t, stdout, "admin_api_token_set")
 	}
 }
 
