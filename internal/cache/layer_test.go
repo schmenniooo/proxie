@@ -90,15 +90,19 @@ func (m *mapCache) only() []byte {
 
 // fakeFwd is an upstream that records what it was sent.
 type fakeFwd struct {
-	mu     sync.Mutex
-	calls  int
-	got    []fwdReq
-	status int
-	header http.Header
-	body   string
-	bodies []string
-	reader func() io.ReadCloser
-	err    error
+	mu       sync.Mutex
+	calls    int
+	got      []fwdReq
+	contexts []context.Context
+	status   int
+	header   http.Header
+	body     string
+	bodies   []string
+	reader   func() io.ReadCloser
+	err      error
+	// block, when set, holds each Forward until it is closed. A cancelled
+	// ctx ends that wait, the way a real upstream call would.
+	block chan struct{}
 }
 
 type fwdReq struct {
@@ -108,7 +112,7 @@ type fwdReq struct {
 	body   string
 }
 
-func (f *fakeFwd) Forward(_ context.Context, tenant config.Tenant, r *http.Request) (*http.Response, error) {
+func (f *fakeFwd) Forward(ctx context.Context, tenant config.Tenant, r *http.Request) (*http.Response, error) {
 	var sent []byte
 	if r.Body != nil {
 		var err error
@@ -118,37 +122,66 @@ func (f *fakeFwd) Forward(_ context.Context, tenant config.Tenant, r *http.Reque
 		}
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls++
 	f.got = append(f.got, fwdReq{tenant: tenant.Name, path: r.URL.Path, header: r.Header.Clone(), body: string(sent)})
-	if f.err != nil {
-		return nil, f.err
-	}
+	f.contexts = append(f.contexts, ctx)
+	block := f.block
+	err := f.err
 	body := f.body
 	if len(f.bodies) > 0 {
 		body = f.bodies[min(f.calls-1, len(f.bodies)-1)]
 	}
-	rc := io.NopCloser(strings.NewReader(body))
-	if f.reader != nil {
-		rc = f.reader()
-	}
-	h := f.header.Clone()
-	if h == nil {
-		h = http.Header{}
-	}
+	reader := f.reader
+	header := f.header.Clone()
 	status := f.status
+	f.mu.Unlock()
+
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	rc := io.NopCloser(strings.NewReader(body))
+	if reader != nil {
+		rc = reader()
+	}
+	if header == nil {
+		header = http.Header{}
+	}
 	if status == 0 {
 		status = http.StatusOK
 	}
 	return &http.Response{
 		StatusCode:    status,
-		Header:        h,
+		Header:        header,
 		Body:          rc,
 		ContentLength: int64(len(body)),
 		Proto:         "HTTP/1.1",
 		ProtoMajor:    1,
 		ProtoMinor:    1,
 	}, nil
+}
+
+func (f *fakeFwd) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// flightCtx is the context of the first Forward. It is nil when nothing
+// has been forwarded.
+func (f *fakeFwd) flightCtx() context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.contexts) == 0 {
+		return nil
+	}
+	return f.contexts[0]
 }
 
 func newLayer(c cache.Cache, fwd cache.Forwarder, opts cache.LayerOptions) *cache.Layer {
@@ -170,9 +203,19 @@ type trip struct {
 
 func roundTrip(t *testing.T, l *cache.Layer, ten config.Tenant, method, target, body string, header http.Header, oversize bool) trip {
 	t.Helper()
-	req := httptest.NewRequestWithContext(t.Context(), method, "http://proxie"+target, strings.NewReader(body))
-	u, err := url.ParseRequestURI(target)
+	got, err := doTrip(t.Context(), l, ten, method, target, body, header, oversize)
 	require.NoError(t, err)
+	return got
+}
+
+// doTrip is roundTrip that returns the error instead of failing the test,
+// so a caller in another goroutine can report it back.
+func doTrip(ctx context.Context, l *cache.Layer, ten config.Tenant, method, target, body string, header http.Header, oversize bool) (trip, error) {
+	req := httptest.NewRequestWithContext(ctx, method, "http://proxie"+target, strings.NewReader(body))
+	u, err := url.ParseRequestURI(target)
+	if err != nil {
+		return trip{}, err
+	}
 	req.URL = u
 	if header != nil {
 		req.Header = header.Clone()
@@ -181,12 +224,16 @@ func roundTrip(t *testing.T, l *cache.Layer, ten config.Tenant, method, target, 
 	if oversize {
 		raw = nil
 	}
-	res, err := l.RoundTrip(t.Context(), ten, req, raw, oversize)
-	require.NoError(t, err)
+	res, err := l.RoundTrip(ctx, ten, req, raw, oversize)
+	if err != nil {
+		return trip{status: res.Status}, err
+	}
 	defer func() { _ = res.Response.Body.Close() }()
 	b, err := io.ReadAll(res.Response.Body)
-	require.NoError(t, err)
-	return trip{code: res.Response.StatusCode, header: res.Response.Header.Clone(), body: string(b), status: res.Status}
+	if err != nil {
+		return trip{status: res.Status}, err
+	}
+	return trip{code: res.Response.StatusCode, header: res.Response.Header.Clone(), body: string(b), status: res.Status}, nil
 }
 
 func TestLayerHitAndMiss(t *testing.T) {
@@ -457,22 +504,44 @@ func TestLayerKeyUsesTenantUpstreamAndHeaders(t *testing.T) {
 }
 
 func TestLayerDoesNotStoreAPartialBody(t *testing.T) {
-	c := newMapCache()
-	fwd := &fakeFwd{reader: func() io.ReadCloser { return &errAfter{n: 2} }}
-	l := newLayer(c, fwd, cache.LayerOptions{})
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://proxie/v1/messages", strings.NewReader(`{}`))
-	u, err := url.ParseRequestURI("/v1/messages")
-	require.NoError(t, err)
-	req.URL = u
+	ten := acme(t, "https://api.anthropic.com")
 
-	res, err := l.RoundTrip(t.Context(), acme(t, "https://api.anthropic.com"), req, []byte(`{}`), false)
-	require.NoError(t, err)
-	_, err = io.ReadAll(res.Response.Body)
-	require.Error(t, err)
-	require.NoError(t, res.Response.Body.Close())
+	t.Run("non-streaming read error fails the call", func(t *testing.T) {
+		c := newMapCache()
+		fwd := &fakeFwd{reader: func() io.ReadCloser { return &errAfter{n: 2} }}
+		l := newLayer(c, fwd, cache.LayerOptions{})
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://proxie/v1/messages", strings.NewReader(`{}`))
+		u, err := url.ParseRequestURI("/v1/messages")
+		require.NoError(t, err)
+		req.URL = u
 
-	assert.Equal(t, cache.Miss, res.Status)
-	assert.Equal(t, 0, c.count())
+		res, err := l.RoundTrip(t.Context(), ten, req, []byte(`{}`), false)
+
+		require.ErrorContains(t, err, "broken upstream")
+		assert.Equal(t, cache.Miss, res.Status)
+		assert.Nil(t, res.Response)
+		assert.Equal(t, 0, c.count())
+	})
+
+	t.Run("streaming read error is not stored", func(t *testing.T) {
+		c := newMapCache()
+		fwd := &fakeFwd{reader: func() io.ReadCloser { return &errAfter{n: 2} }}
+		l := newLayer(c, fwd, cache.LayerOptions{})
+		body := []byte(`{"stream":true}`)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://proxie/v1/messages", strings.NewReader(string(body)))
+		u, err := url.ParseRequestURI("/v1/messages")
+		require.NoError(t, err)
+		req.URL = u
+
+		res, err := l.RoundTrip(t.Context(), ten, req, body, false)
+		require.NoError(t, err)
+		_, err = io.ReadAll(res.Response.Body)
+		require.ErrorContains(t, err, "broken upstream")
+		require.NoError(t, res.Response.Body.Close())
+
+		assert.Equal(t, cache.Miss, res.Status)
+		assert.Equal(t, 0, c.count())
+	})
 }
 
 func TestLayerInvalidPathDoesNotForward(t *testing.T) {

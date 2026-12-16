@@ -1,5 +1,6 @@
 // Package cache stores response entries and serves the hit/miss flow in
-// front of an upstream. Redis is the only store.
+// front of an upstream. Identical non-streaming misses in one process share
+// one upstream call. Redis is the only store.
 package cache
 
 import (

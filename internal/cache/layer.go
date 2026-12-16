@@ -14,6 +14,7 @@ import (
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/keygen"
 	"github.com/schmenniooo/proxie/internal/proxy"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -52,8 +53,12 @@ type LayerOptions struct {
 
 // Layer is the hit/miss flow. It asks the cache, replays a hit, and on a
 // miss forwards to the upstream and stores a copy when the response may be
-// cached. Redis errors are logged and treated as a miss: the request is
-// still forwarded.
+// cached. Concurrent identical non-streaming misses share one upstream call.
+// Redis errors are logged and treated as a miss: the request is still
+// forwarded.
+//
+// A Layer must not be copied after it is first used: flights holds the
+// in-process singleflight group.
 type Layer struct {
 	cache         Cache
 	fwd           Forwarder
@@ -62,6 +67,7 @@ type Layer struct {
 	keyHeaders    []string
 	ignoreFields  []string
 	logger        *slog.Logger
+	flights       singleflight.Group
 }
 
 // Outcome is one trip through the Layer. Response is nil when the error is
@@ -100,6 +106,12 @@ func NewLayer(logger *slog.Logger, c Cache, fwd Forwarder, opts LayerOptions) *L
 // body) or Miss (the cache was consulted and did not serve the response).
 // A request header X-Proxie-Cache: bypass skips the lookup and the store,
 // so it neither returns nor overwrites a cached response.
+//
+// Identical non-streaming misses (the same cache key) that overlap in this
+// process share one upstream call. A JSON body with a top-level stream
+// value of true is forwarded on its own: streaming responses are not
+// coalesced. The shared call is not tied to the caller's context, so one
+// caller leaving does not fail the others, and the result is still cached.
 func (l *Layer) RoundTrip(ctx context.Context, tenant config.Tenant, r *http.Request, body []byte, oversize bool) (Outcome, error) {
 	if err := proxy.CheckPath(r.URL.Path); err != nil {
 		return Outcome{Status: Bypass}, err
@@ -123,6 +135,16 @@ func (l *Layer) RoundTrip(ctx context.Context, tenant config.Tenant, r *http.Req
 	if resp, ok := l.lookup(ctx, tenant, r, key); ok { //nolint:bodyclose // caller closes
 		return Outcome{Response: resp, Status: Hit}, nil
 	}
+	if streamingRequest(body) {
+		return l.forwardMiss(ctx, tenant, r, key)
+	}
+	return l.coalesce(ctx, tenant, r, body, key)
+}
+
+// forwardMiss sends r upstream for this caller only. Closing the body
+// stores a cacheable copy. Streaming misses use this path so each caller
+// keeps its own upstream call and its own cancellation.
+func (l *Layer) forwardMiss(ctx context.Context, tenant config.Tenant, r *http.Request, key string) (Outcome, error) {
 	resp, err := l.fwd.Forward(ctx, tenant, r) //nolint:bodyclose // caller closes; Close stores a 2xx copy
 	if err != nil {
 		return Outcome{Status: Miss}, err
