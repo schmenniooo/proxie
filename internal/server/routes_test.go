@@ -49,3 +49,28 @@ func TestPathOutsidePrefixIsNotProxied(t *testing.T) {
 	assert.JSONEq(t, `{"error":"not found"}`, w.Body.String())
 	assert.False(t, called)
 }
+
+func TestProxyPortDoesNotServeAdminEndpoints(t *testing.T) {
+	engine := newServer(t, slog.New(slog.DiscardHandler))
+	for _, path := range []string{"/healthz", "/readyz", "/metrics", "/config", "/tenants"} {
+		t.Run(path+" without key", func(t *testing.T) {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+
+			engine.ServeHTTP(w, req)
+
+			assert.Equal(t, http.StatusUnauthorized, w.Code)
+			assert.NotContains(t, w.Body.String(), `"redis"`)
+			assert.NotContains(t, w.Body.String(), "proxie_cache_hits_total")
+		})
+		t.Run(path+" with key", func(t *testing.T) {
+			w := httptest.NewRecorder()
+
+			engine.ServeHTTP(w, newRequest(t, http.MethodGet, path))
+
+			assert.Equal(t, http.StatusNotFound, w.Code)
+			assert.JSONEq(t, `{"error":"not found"}`, w.Body.String())
+			assert.Equal(t, cache.Bypass, w.Header().Get(cache.Header))
+		})
+	}
+}

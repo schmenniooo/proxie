@@ -54,6 +54,7 @@ func TestProxyForwardsRequest(t *testing.T) {
 	w := httptest.NewRecorder()
 	req := newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages?x=1", `{"model":"m"}`)
 	req.Header.Set("Authorization", "Bearer provider-key")
+	req.Header.Set(auth.AdminHeader, "admin-secret")
 
 	newServerWithUpstream(t, discard(), c.handler(http.StatusCreated, `{"id":"1"}`), defaultTimeout, defaultMaxRequestBytes).
 		ServeHTTP(w, req)
@@ -65,6 +66,7 @@ func TestProxyForwardsRequest(t *testing.T) {
 	assert.JSONEq(t, `{"model":"m"}`, c.body)
 	assert.Equal(t, "Bearer provider-key", c.header.Get("Authorization"))
 	assert.Empty(t, c.header.Values(auth.Header))
+	assert.Empty(t, c.header.Values(auth.AdminHeader))
 	assert.Equal(t, http.StatusCreated, w.Code)
 	assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
 	assert.Equal(t, "r1", w.Header().Get("X-Request-Id"))

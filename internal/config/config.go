@@ -7,8 +7,10 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net"
@@ -51,7 +53,12 @@ type Config struct {
 	MaxEntryBytes   int64 `name:"max-entry-bytes" env:"PROXIE_MAX_ENTRY_BYTES" default:"10485760" help:"Max stored response."`
 
 	Addr      string `name:"addr" env:"PROXIE_ADDR" default:":8080" placeholder:"HOST:PORT" help:"Proxy listen address."`
-	AdminAddr string `name:"admin-addr" env:"PROXIE_ADMIN_ADDR" default:":9090" placeholder:"HOST:PORT" help:"Admin listen address (/healthz, /metrics)."`
+	AdminAddr string `name:"admin-addr" env:"PROXIE_ADMIN_ADDR" default:":9090" placeholder:"HOST:PORT" help:"Admin listen address (/healthz, /readyz, /metrics, /config, /tenants). Requires PROXIE_ADMIN_API_TOKEN; do not expose it publicly."`
+
+	// AdminAPIToken is the credential for the admin listener
+	// (PROXIE_ADMIN_API_TOKEN). It is not a tenant key: it authorizes every
+	// admin endpoint. Env only, so it never appears on the command line.
+	AdminAPIToken string `kong:"-"`
 
 	UpstreamTimeout        time.Duration `name:"upstream-timeout" env:"PROXIE_UPSTREAM_TIMEOUT" default:"120s" help:"Upstream, non-streaming, total."`
 	StreamFirstByteTimeout time.Duration `name:"stream-first-byte-timeout" env:"PROXIE_STREAM_FIRST_BYTE_TIMEOUT" default:"30s" help:"Upstream, streaming, time to first piece."`
@@ -145,6 +152,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Int64("max_entry_bytes", c.MaxEntryBytes),
 		slog.String("addr", c.Addr),
 		slog.String("admin_addr", c.AdminAddr),
+		slog.Bool("admin_api_token_set", c.AdminAPIToken != ""),
 		slog.String("upstream_timeout", c.UpstreamTimeout.String()),
 		slog.String("stream_first_byte_timeout", c.StreamFirstByteTimeout.String()),
 		slog.String("stream_idle_timeout", c.StreamIdleTimeout.String()),
@@ -154,6 +162,31 @@ func (c Config) LogValue() slog.Value {
 		slog.String("log_format", c.Log.Format),
 		slog.String("log_file", c.Log.File),
 	)
+}
+
+// WriteMaskedJSON writes the resolved config as indented JSON with secrets
+// masked, the same document `proxie config --json` and GET /config serve.
+func (c Config) WriteMaskedJSON(w io.Writer) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(slogToJSON(c.LogValue()))
+}
+
+// slogToJSON converts v into values encoding/json can marshal.
+func slogToJSON(v slog.Value) any {
+	v = v.Resolve()
+	switch v.Kind() {
+	case slog.KindGroup:
+		m := map[string]any{}
+		for _, a := range v.Group() {
+			m[a.Key] = slogToJSON(a.Value)
+		}
+		return m
+	case slog.KindBool, slog.KindInt64, slog.KindUint64, slog.KindFloat64, slog.KindAny:
+		return v.Any()
+	default:
+		return v.String()
+	}
 }
 
 // RedactURL masks the password and drops the query and fragment, which can
@@ -183,6 +216,7 @@ func (c *Config) Complete(environ []string) error {
 	v := &validator{vars: vars}
 
 	c.Tenants = v.tenants(c.UpstreamURL)
+	v.adminToken(c)
 	v.requiredURL("RedisURL", c.RedisURL, "redis", "rediss")
 
 	c.IgnoreFields = cleanList(c.IgnoreFields, false)
@@ -277,6 +311,25 @@ func (v *validator) checkURL(name string, u URL, schemes ...string) bool {
 		return false
 	}
 	return true
+}
+
+// adminToken loads PROXIE_ADMIN_API_TOKEN. It is required and must not
+// equal a tenant key. The error never repeats the token.
+func (v *validator) adminToken(c *Config) {
+	const name = "PROXIE_ADMIN_API_TOKEN"
+	c.AdminAPIToken = strings.TrimSpace(v.vars[name])
+	if c.AdminAPIToken == "" {
+		v.fail(name, "required")
+		return
+	}
+	for _, tenant := range slices.Sorted(maps.Keys(c.Tenants)) {
+		for _, key := range c.Tenants[tenant].Keys {
+			if key == c.AdminAPIToken {
+				v.fail(name, "must not be a key of tenant %q", tenant)
+				return
+			}
+		}
+	}
 }
 
 // tenants builds the tenants from the PROXIE_API_KEY_<TENANT> and

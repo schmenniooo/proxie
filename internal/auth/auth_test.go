@@ -16,6 +16,22 @@ func tenants() map[string]config.Tenant {
 	}
 }
 
+func TestAdminTokenAllowsOnlyTheConfiguredToken(t *testing.T) {
+	token, err := auth.NewAdminToken("  admin-secret  ")
+	require.NoError(t, err)
+
+	assert.True(t, token.Allows("admin-secret"))
+	for _, got := range []string{"", "admin-secret ", "Admin-secret", "acme-key"} {
+		assert.False(t, token.Allows(got), "%q", got)
+	}
+	assert.False(t, (*auth.AdminToken)(nil).Allows("admin-secret"))
+}
+
+func TestNewAdminTokenRejectsEmpty(t *testing.T) {
+	_, err := auth.NewAdminToken("  ")
+	require.Error(t, err)
+}
+
 func TestLookupResolvesTenant(t *testing.T) {
 	a, err := auth.New(tenants())
 	require.NoError(t, err)

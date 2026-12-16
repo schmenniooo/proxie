@@ -6,9 +6,12 @@ package auth
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/schmenniooo/proxie/internal/config"
 )
@@ -16,6 +19,10 @@ import (
 // Header carries the proxie key of a request. It is removed before the
 // request is forwarded.
 const Header = "X-Proxie-Key"
+
+// AdminHeader carries PROXIE_ADMIN_API_TOKEN. It is not a tenant key: one
+// token authorizes every admin endpoint, which covers all tenants.
+const AdminHeader = "X-Proxie-Admin-Token"
 
 // keyHash is the SHA-256 hash of a proxie key.
 type keyHash [sha256.Size]byte
@@ -54,6 +61,32 @@ func New(tenants map[string]config.Tenant) (*Authenticator, error) {
 		}
 	}
 	return &Authenticator{byKey: byKey}, nil
+}
+
+// AdminToken is the credential for the admin listener. The raw token is
+// hashed once at startup. A request is checked by hashing the header, so
+// the raw token is never compared and lookup timing does not depend on it.
+type AdminToken struct {
+	sum keyHash
+}
+
+// NewAdminToken hashes token. An empty token is rejected.
+func NewAdminToken(token string) (*AdminToken, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, errors.New("admin token is empty")
+	}
+	return &AdminToken{sum: hashKey(token)}, nil
+}
+
+// Allows reports whether token is the admin token. An empty value does not
+// match. A nil AdminToken allows nothing.
+func (t *AdminToken) Allows(token string) bool {
+	if t == nil || token == "" {
+		return false
+	}
+	got := hashKey(token)
+	return subtle.ConstantTimeCompare(t.sum[:], got[:]) == 1
 }
 
 // Lookup returns the tenant that owns key. An empty or unknown key matches

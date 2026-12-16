@@ -21,6 +21,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// *cache.Redis is what serve passes to the admin listener.
+var _ server.Pinger = (*cache.Redis)(nil)
+
 // testKey is the proxie key of tenant "acme" in newServer.
 const testKey = "acme-key"
 
@@ -82,7 +85,7 @@ func newServerWithUpstream(t *testing.T, logger *slog.Logger, upstream http.Hand
 	t.Helper()
 	srv := httptest.NewServer(upstream)
 	t.Cleanup(srv.Close)
-	return newServerWithURL(t, logger, srv.URL, timeout, maxRequestBytes)
+	return newServerWithMetrics(t, logger, srv.URL, timeout, maxRequestBytes, nil)
 }
 
 // newStreamEngine returns the engine with stream timeouts and a stored-entry
@@ -108,13 +111,23 @@ func newStreamEngine(t *testing.T, upstream http.Handler, timeout, first, idle t
 		MaxEntryBytes: maxEntry,
 		KeyHeaders:    config.DefaultKeyHeaders,
 	})
-	return server.New(discard(), a, layer, defaultMaxRequestBytes)
+	return server.New(discard(), a, layer, defaultMaxRequestBytes, server.NewMetrics())
 }
 
 // newServerWithURL returns the engine with tenant "acme" forwarding to
 // rawURL.
 func newServerWithURL(t *testing.T, logger *slog.Logger, rawURL string, timeout time.Duration, maxRequestBytes int64) *gin.Engine {
 	t.Helper()
+	return newServerWithMetrics(t, logger, rawURL, timeout, maxRequestBytes, nil)
+}
+
+// newServerWithMetrics is newServerWithURL with a shared metrics registry.
+// A nil metrics still records, on a registry the caller cannot see.
+func newServerWithMetrics(t *testing.T, logger *slog.Logger, rawURL string, timeout time.Duration, maxRequestBytes int64, metrics *server.Metrics) *gin.Engine {
+	t.Helper()
+	if metrics == nil {
+		metrics = server.NewMetrics()
+	}
 	u, err := url.Parse(rawURL)
 	require.NoError(t, err)
 	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u}})
@@ -124,7 +137,7 @@ func newServerWithURL(t *testing.T, logger *slog.Logger, rawURL string, timeout 
 		MaxEntryBytes: defaultMaxEntryBytes,
 		KeyHeaders:    config.DefaultKeyHeaders,
 	})
-	return server.New(logger, a, layer, maxRequestBytes)
+	return server.New(logger, a, layer, maxRequestBytes, metrics)
 }
 
 // newRequest returns a request that carries testKey.

@@ -93,6 +93,8 @@ services:
       args:
         VERSION: ${PROXIE_VERSION:-dev}
         COMMIT: ${PROXIE_COMMIT:-unknown}
+    # The admin port (PROXIE_ADMIN_ADDR, default :9090) is not published.
+    # Requests need PROXIE_ADMIN_API_TOKEN.
     ports:
       - "${PROXIE_PORT:-8080}:8080"
     # proxie's own settings only (see .env.proxie.example).

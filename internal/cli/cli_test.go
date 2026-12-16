@@ -30,9 +30,10 @@ func setEnv(t *testing.T, vars map[string]string) {
 // validEnv returns a valid environment with Redis at redisAddr.
 func validEnv(redisAddr string) map[string]string {
 	return map[string]string{
-		"PROXIE_UPSTREAM_URL": "https://api.example.com",
-		"PROXIE_REDIS_URL":    "redis://" + redisAddr,
-		"PROXIE_API_KEY_ACME": "key-secret",
+		"PROXIE_UPSTREAM_URL":    "https://api.example.com",
+		"PROXIE_REDIS_URL":       "redis://" + redisAddr,
+		"PROXIE_API_KEY_ACME":    "key-secret",
+		"PROXIE_ADMIN_API_TOKEN": "admin-secret",
 	}
 }
 
@@ -104,5 +105,7 @@ func TestRunHelpListsNoAPIKeyFlag(t *testing.T) {
 	_, stdout, _ := run(t.Context(), "--help")
 
 	assert.NotContains(t, stdout, "--api-key")
+	assert.NotContains(t, stdout, "--admin-api-token")
 	assert.Contains(t, stdout, "PROXIE_API_KEY_<TENANT>")
+	assert.Contains(t, stdout, "PROXIE_ADMIN_API_TOKEN")
 }

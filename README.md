@@ -77,6 +77,22 @@ docker exec proxie proxie config
 
 No command prints prompts, bodies or keys.
 
+## Admin
+
+Health, readiness, metrics, config and tenants are served on
+`PROXIE_ADMIN_ADDR` (default `:9090`), not on the proxy port. The listener
+is read-only. Send `X-Proxie-Admin-Token` with `PROXIE_ADMIN_API_TOKEN`.
+That token is not a tenant key: it can read every tenant. Do not publish
+the port. `task run` does not map it. Probe `/healthz` and `/readyz`, and
+scrape `/metrics`, from a private network.
+
+`/healthz` does not check Redis, so a Redis outage does not restart proxie.
+`/readyz` stays `200` when Redis is down (`"redis": "down"`): proxie fails
+open, and that outage should not take every replica out of the load
+balancer. `GET /config` is the same masked JSON as `proxie config --json`.
+`GET /tenants` lists each tenant's name, key count and redacted upstream
+URL, never the keys.
+
 ## Logging
 
 Logs are structured (`log/slog`, JSON by default) and always go to stdout.
