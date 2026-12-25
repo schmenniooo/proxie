@@ -1,7 +1,8 @@
 name: release
 
 # Run manually: create the tag (1.2.3), then run this workflow on that tag.
-# It publishes the image and creates the GitHub release named v1.2.3.
+# It publishes the image, creates the GitHub release named v1.2.3, and
+# creates the same tag on main in the GitLab deployments repo.
 on:
   workflow_dispatch:
 
@@ -54,3 +55,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: gh release create "$TAG" --verify-tag --title "v$TAG" --generate-notes
+      - name: Trigger GitLab deployment
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_PROJECT_ID: ${{ vars.GITLAB_PROJECT_ID }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          curl --fail-with-body -sS -X POST \
+            -H "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+            "https://gitlab.com/api/v4/projects/$GITLAB_PROJECT_ID/repository/tags" \
+            --form-string "tag_name=$TAG" \
+            --form-string "ref=main" \
+            --form-string "message=proxie $TAG"
