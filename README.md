@@ -1,7 +1,78 @@
 # proxie
-A prompt caching proxy for LLM APIs, written in Go + Gin
 
-Project management: [Linear project "Proxie"](https://linear.app/smithlabs/project/proxie-a95d16693e25/overview)
+A prompt caching proxy for LLM APIs, written in Go + Gin.
+
+proxie sits between a caller and an LLM provider. Identical requests are
+answered from Redis instead of paying the provider again. It is
+provider-agnostic: each tenant forwards to one upstream base URL, and the
+caller still sends the provider key.
+
+```
+caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env var)
+                 │
+                 └──▶ Redis
+```
+
+Design decisions live in [`docs/design.md`](docs/design.md). How to work on
+the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
+
+## Capabilities
+
+- **Response cache.** Identical `POST` requests with a 2xx response are
+  stored in Redis and replayed. Errors are never cached. Default TTL is
+  1 hour. Callers opt out per request with `X-Proxie-Cache: bypass`. Every
+  response carries `X-Proxie-Cache: HIT`, `MISS`, or `BYPASS`.
+- **Provider-agnostic proxy.** Point an SDK at
+  `http://<proxie>/v1/upstream`. proxie strips that prefix and forwards the
+  rest to the tenant's upstream (`https://api.anthropic.com`,
+  `https://api.openai.com`, a local model, or any other `http`/`https`
+  base URL). The same tenant can call any endpoint of its provider.
+- **Multi-tenant auth.** Callers send `X-Proxie-Key`. Each tenant has its
+  own keys and optional upstream URL. Keys stay in the environment, are
+  compared as hashes, and are never logged. proxie never holds provider
+  keys: `Authorization` and `x-api-key` are forwarded untouched.
+- **Streaming.** `Content-Type: text/event-stream` responses are passed
+  through as they arrive. A stream is stored only after a clean 2xx end.
+  Streaming requests are not coalesced.
+- **Coalescing.** Concurrent identical non-streaming misses in one process
+  share a single upstream call.
+- **Fail open.** If Redis is down or slow, the request is forwarded
+  uncached. `/readyz` stays `200` during a Redis outage so replicas stay
+  in the load balancer.
+- **CLI.** One binary: `serve`, `doctor`, `config`, `version`.
+- **Admin listener.** Health, readiness, Prometheus metrics, masked
+  config, and the tenant list on a separate port. Read-only, token
+  protected, not meant to be public.
+- **Safe logs.** Structured logs never include prompts, bodies, headers,
+  query strings, or keys.
+
+## Quick start
+
+Callers keep their usual provider request. They change the base URL and
+add the proxie key:
+
+```
+SDK base URL     http://localhost:8080/v1/upstream
+SDK request      POST http://localhost:8080/v1/upstream/v1/chat/completions
+proxie key       X-Proxie-Key: <tenant key>
+provider key     Authorization or x-api-key, as the provider expects
+```
+
+```
+curl -sS -D - http://localhost:8080/v1/upstream/v1/chat/completions \
+  -H "X-Proxie-Key: $PROXIE_KEY" \
+  -H "Authorization: Bearer $PROVIDER_KEY" \
+  -H "content-type: application/json" \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Say hi."}]}'
+```
+
+The first identical `POST` is a `MISS` and reaches the provider. The next
+one is a `HIT` and is served from Redis. Send `X-Proxie-Cache: bypass` to
+skip the cache for one request.
+
+Images are published to `ghcr.io/schmenniooo/proxie` on a version tag.
+Pin the version (`1.2.3`), never `latest`. Local development uses Docker
+Compose, below.
 
 ## Running
 
@@ -109,3 +180,9 @@ Prompts, bodies, headers, query strings and keys are never logged.
 - **Docker with a log file:** mount a volume and point `PROXIE_LOG_FILE` into
   it, for example `-v ./logs:/var/log/proxie`. The image runs as a non-root
   user, so the mounted directory must be writable for it.
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md). In short: Docker and Task, a
+branch and a pull request, `task check` before you open it, and
+[`docs/design.md`](docs/design.md) as the source of truth for behaviour.
