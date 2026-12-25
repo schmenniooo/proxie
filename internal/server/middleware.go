@@ -17,6 +17,9 @@ import (
 // tenantKey is the Gin context key of the authenticated tenant.
 const tenantKey = "proxie.tenant"
 
+// identityKey is the Gin context key of the mapped tenant_id and agent_id.
+const identityKey = "proxie.identity"
+
 // accessLog logs one line per request. It logs the path only: query strings
 // can carry provider keys (for example ?key=), and headers and bodies carry
 // keys and prompts, so none of them are logged.
@@ -108,7 +111,13 @@ func requireProxieKey(a *auth.Authenticator) gin.HandlerFunc {
 			unauthorized(c)
 			return
 		}
+		id, ok := a.Identity(keys[0])
+		if !ok {
+			unauthorized(c)
+			return
+		}
 		c.Set(tenantKey, t)
+		c.Set(identityKey, id)
 		c.Next()
 	}
 }
@@ -141,4 +150,18 @@ func TenantFrom(c *gin.Context) (config.Tenant, bool) {
 	}
 	t, ok := v.(config.Tenant)
 	return t, ok
+}
+
+// IdentityFrom returns the tenant_id and agent_id that requireProxieKey
+// mapped for the request. Audit middleware reads this after the key check.
+// A missing or foreign key never sets it, so an unauthenticated request
+// cannot be attributed to another agent. Request headers other than
+// X-Proxie-Key are ignored: the caller cannot choose the identity.
+func IdentityFrom(c *gin.Context) (auth.Identity, bool) {
+	v, ok := c.Get(identityKey)
+	if !ok {
+		return auth.Identity{}, false
+	}
+	id, ok := v.(auth.Identity)
+	return id, ok
 }

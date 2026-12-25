@@ -26,7 +26,7 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
 
-	authenticator, err := auth.New(cfg.Tenants)
+	authenticator, err := auth.New(cfg.Tenants, cfg.CustomerID)
 	if err != nil {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
