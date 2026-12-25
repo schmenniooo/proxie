@@ -127,6 +127,37 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
   tenant can slow the others (noisy neighbor). Per-tenant rate limiting is not
   part of v1.
 
+### Identity for audit events
+
+A proxie tenant is one caller, and one caller is one agent. The proxie key
+is that identity: it is checked in constant time and cannot be chosen or
+overridden by the caller. There is no extra identity header.
+
+The customer company is a separate ID, `PROXIE_CUSTOMER_ID`. Every caller of
+one proxie process belongs to that company. After a successful key check,
+proxie maps the caller to generic metadata:
+
+| Event field | Source |
+| --- | --- |
+| `tenant_id` | `PROXIE_CUSTOMER_ID` (the customer company) |
+| `agent_id` | the proxie tenant name (the caller / agent) |
+
+`internal/auth` resolves both from the key. The request path does not:
+`/v1/upstream`, and later provider prefixes such as `/v1/openai`, map to the
+same identity. A missing, unknown or revoked key yields no identity, so an
+audit event cannot be attributed to another agent.
+
+The same mapping applies to tenants from `PROXIE_API_KEY_<TENANT>` and to
+tenants created, rotated or revoked at runtime through the admin listener.
+`auth.Authenticator.Replace` rebuilds the key index so those changes take
+effect without a restart. Several keys on one tenant (rotation) still map
+to the same `agent_id`.
+
+When `PROXIE_AUDIT_ENABLED` is true, startup requires `PROXIE_CUSTOMER_ID`,
+`PROXIE_AUDIT_BACKEND_URL` and `PROXIE_AUDIT_INGEST_KEY`, and reports every
+missing or invalid value together. The ingest key is environment only and
+is never logged.
+
 ## Cache key
 
 `proxie_v1_<tenant>_<sha256>`
@@ -226,8 +257,9 @@ The config struct is also the flag set of the CLI (Kong struct tags): every
 variable below except the per-tenant ones has a flag of the same name in
 kebab case (`PROXIE_CACHE_TTL` is `--cache-ttl`, `PROXIE_LOG_FILE` is
 `--log-file`). A flag wins over its variable, which wins over the default.
-Tenant keys, per-tenant upstream URLs and `PROXIE_ADMIN_API_TOKEN` are env
-only: a secret on a command line would show up in the process list.
+Tenant keys, per-tenant upstream URLs, `PROXIE_ADMIN_API_TOKEN` and
+`PROXIE_AUDIT_INGEST_KEY` are env only: a secret on a command line would
+show up in the process list.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
@@ -255,6 +287,10 @@ only: a secret on a command line would show up in the process list.
 | `PROXIE_LOG_FILE_MAX_MB` | Rotate the log file at this size | `100` |
 | `PROXIE_LOG_FILE_MAX_BACKUPS` | Rotated log files to keep (`0` keeps all) | `5` |
 | `PROXIE_LOG_FILE_MAX_AGE_DAYS` | Delete rotated log files older than this (`0` keeps them) | `14` |
+| `PROXIE_AUDIT_ENABLED` | Require the audit identity settings below | `false` |
+| `PROXIE_CUSTOMER_ID` | Customer company ID, written as `tenant_id` on audit events. A proxie tenant is the agent, not this ID | required when audit is enabled |
+| `PROXIE_AUDIT_BACKEND_URL` | Audit backend base URL (`http`/`https`) | required when audit is enabled |
+| `PROXIE_AUDIT_INGEST_KEY` | Credential for the audit backend. Env only | required when audit is enabled |
 
 Startup fails and lists every missing or invalid variable at once. Only a
 value that cannot be parsed at all (for example `PROXIE_CACHE_TTL=soon`) is
@@ -330,7 +366,8 @@ internal/logging/  slog setup, stdout plus optional rotated file
 internal/keygen/   canonicalization and cache key building
 internal/cache/    Cache interface and Redis implementation, hit/miss flow, coalescing
 internal/proxy/    reverse proxy to the tenant's upstream
-internal/auth/     proxie key check, admin token check and tenant lookup (tenants are loaded in config)
+internal/auth/     proxie key check, admin token check, tenant lookup and
+                   identity mapping (`tenant_id`, `agent_id`)
 ```
 
 Handlers are the starting point of business logic. `server.go` only builds the

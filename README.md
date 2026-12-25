@@ -31,6 +31,11 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
   own keys and optional upstream URL. Keys stay in the environment, are
   compared as hashes, and are never logged. proxie never holds provider
   keys: `Authorization` and `x-api-key` are forwarded untouched.
+- **Caller identity.** One proxie key is one agent. The customer company
+  is `PROXIE_CUSTOMER_ID`. After the key check, a request carries
+  `tenant_id` (the company) and `agent_id` (the proxie tenant) for audit
+  events. The caller cannot set those values, and the request path does
+  not change them.
 - **Streaming.** `Content-Type: text/event-stream` responses are passed
   through as they arrive. A stream is stored only after a clean 2xx end.
   Streaming requests are not coalesced.
