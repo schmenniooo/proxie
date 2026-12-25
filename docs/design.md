@@ -1,23 +1,26 @@
 # proxie design
 
-proxie is a standalone reverse proxy that caches responses of LLM APIs. It
-sits between a caller application and an LLM provider. Identical requests are
-answered from Redis instead of paying the provider again.
+proxie is a standalone reverse proxy for LLM APIs. It sits between a caller
+application and an LLM provider. When the response cache is enabled,
+identical requests are answered from Redis instead of paying the provider
+again. The cache is off by default: proxie then forwards every request and
+does not need Redis.
 
 ```
 caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env var)
                  │
-                 └──▶ Redis
+                 └──▶ Redis (only when PROXIE_CACHE_ENABLED=true)
 ```
 
 ## Scope
 
-- A response cache: identical request, stored response. Provider-side prompt
-  caching hints (for example Anthropic `cache_control`) are out of scope.
+- An optional response cache: identical request, stored response. Off unless
+  `PROXIE_CACHE_ENABLED=true`. Provider-side prompt caching hints (for
+  example Anthropic `cache_control`) are out of scope.
 - Provider-agnostic. Each tenant forwards to one upstream base URL set by env
   var, with a deployment-wide default. There is no provider-specific code.
 - Standalone microservice. It is not a Gin middleware library.
-- Redis is the only store.
+- Redis is the only store, and only when the cache is enabled.
 
 ## Request flow
 
@@ -28,7 +31,9 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
 2. proxie checks the proxie key and resolves the tenant and its upstream URL.
    The proxie key header is removed before forwarding. The provider key is
    forwarded untouched.
-3. proxie builds the cache key and asks Redis.
+3. When the cache is enabled, proxie builds the cache key and asks Redis.
+   When it is disabled, the request is forwarded and nothing is read from
+   or written to Redis.
 4. Hit: the stored response is replayed.
 5. Miss: the request is forwarded to the tenant's upstream, the response is
    passed back and a copy is stored.
@@ -153,6 +158,9 @@ never share an entry.
 
 ## Cache semantics
 
+- The cache is off unless `PROXIE_CACHE_ENABLED=true`. With it off, every
+  response carries `X-Proxie-Cache: BYPASS`, Redis is not contacted, and
+  `PROXIE_REDIS_URL` is not required.
 - Only `POST` requests with a 2xx response are cached. Errors are never cached.
 - Everything cacheable is cached, including non-deterministic requests
   (temperature above 0). Callers opt out per request with
@@ -234,20 +242,21 @@ only: a secret on a command line would show up in the process list.
 | `PROXIE_API_KEY_<TENANT>` | Proxie key(s) of a tenant | at least one required |
 | `PROXIE_UPSTREAM_URL_<TENANT>` | Base URL the tenant's requests are forwarded to (`http`/`https`), for example `https://api.anthropic.com`, not an endpoint like `.../v1/messages`. The caller's path after `/v1/upstream` is appended (see [Proxying](#proxying)) | `PROXIE_UPSTREAM_URL` |
 | `PROXIE_UPSTREAM_URL` | Default upstream base URL for tenants without their own (same form) | required unless every tenant has one |
-| `PROXIE_REDIS_URL` | Redis URL (`rediss://` for TLS) | required |
-| `PROXIE_REDIS_PASSWORD` | Redis password | empty |
-| `PROXIE_CACHE_TTL` | Entry lifetime | `1h` |
+| `PROXIE_CACHE_ENABLED` | Store complete responses in Redis. When `false`, proxie runs without Redis and every proxied response is `BYPASS` | `false` |
+| `PROXIE_REDIS_URL` | Redis URL (`rediss://` for TLS). Ignored when the cache is disabled | required when the cache is enabled |
+| `PROXIE_REDIS_PASSWORD` | Redis password. Ignored when the cache is disabled | empty |
+| `PROXIE_CACHE_TTL` | Entry lifetime. Ignored when the cache is disabled | `1h` |
 | `PROXIE_IGNORE_FIELDS` | Body fields excluded from the hash | empty |
 | `PROXIE_KEY_HEADERS` | Header allow-list for the hash. Unset uses the default, set but empty means no headers | `content-type,anthropic-version,anthropic-beta` |
 | `PROXIE_MAX_REQUEST_BYTES` | Max request body | `10485760` |
-| `PROXIE_MAX_ENTRY_BYTES` | Max stored response | `10485760` |
+| `PROXIE_MAX_ENTRY_BYTES` | Max stored response. Ignored when the cache is disabled | `10485760` |
 | `PROXIE_ADDR` | Proxy listen address | `:8080` |
 | `PROXIE_ADMIN_API_TOKEN` | Admin listener token, sent as `X-Proxie-Admin-Token`. Not a tenant key: it authorizes every admin endpoint. Env only | required |
 | `PROXIE_ADMIN_ADDR` | Admin listen address. Read-only; do not expose it publicly | `:9090` |
 | `PROXIE_UPSTREAM_TIMEOUT` | Upstream, non-streaming, total | `120s` |
 | `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` | Upstream, streaming, time to first piece | `30s` |
 | `PROXIE_STREAM_IDLE_TIMEOUT` | Upstream, streaming, max silence between pieces | `30s` |
-| `PROXIE_REDIS_TIMEOUT` | Redis operation | `200ms` |
+| `PROXIE_REDIS_TIMEOUT` | Redis operation. Ignored when the cache is disabled | `200ms` |
 | `PROXIE_SHUTDOWN_TIMEOUT` | Time in-flight requests get to finish on SIGINT/SIGTERM | `25s` |
 | `PROXIE_LOG_LEVEL` | `debug`, `info`, `warn` or `error` | `info` |
 | `PROXIE_LOG_FORMAT` | `json` or `text` | `json` |
@@ -269,7 +278,7 @@ share the code paths of the server, so they cannot drift from it.
 | Command | Purpose |
 | --- | --- |
 | `proxie serve` | The proxy. The default when no command is given, so `proxie --addr :9000` works too |
-| `proxie doctor` | Checks config, Redis (PING, latency, `maxmemory-policy`), each upstream (DNS, TLS, HTTP) and the log file. The upstream request carries no provider key (proxie holds none), so 401/403 is the expected answer and is reported as "reachable, auth required"; it proves reachability, not that a key works. `pass`, `warn` or `fail` per check, table or `--json`, exit code 1 when a check fails |
+| `proxie doctor` | Checks config, Redis when the cache is enabled (PING, latency, `maxmemory-policy`), each upstream (DNS, TLS, HTTP) and the log file. The Redis checks are skipped when `PROXIE_CACHE_ENABLED=false`. The upstream request carries no provider key (proxie holds none), so 401/403 is the expected answer and is reported as "reachable, auth required"; it proves reachability, not that a key works. `pass`, `warn` or `fail` per check, table or `--json`, exit code 1 when a check fails |
 | `proxie config` | The resolved config with secrets masked (`Config.LogValue`), text or `--json` |
 | `proxie version` | Version and commit, set via ldflags at build time |
 
@@ -308,8 +317,8 @@ once. One listener dying stops the other as well.
 | Endpoint | Response |
 | --- | --- |
 | `GET /healthz` | Liveness. `200` `{"status":"ok"}` while the process serves requests. No dependency checks, so a Redis outage does not fail the probe and restart proxie. |
-| `GET /readyz` | Readiness. Pings Redis within `PROXIE_REDIS_TIMEOUT`. `200` `{"status":"ok","redis":"up"}` when Redis answers, and `200` `{"status":"degraded","redis":"down"}` when it does not. proxie fails open, so a Redis outage must not take every replica out of the load balancer. A failed ping is logged as a warning without the error text, which can repeat the Redis URL. |
-| `GET /metrics` | Prometheus text, scrapable by Grafana or CloudWatch. Counters `proxie_cache_hits_total`, `proxie_cache_misses_total`, `proxie_cache_bypasses_total` and `proxie_errors_total`, plus histogram `proxie_request_duration_seconds`, each with a `tenant` label. `proxie_errors_total` counts requests proxie failed itself (it could not read, forward or write the response), not an upstream HTTP status that was forwarded. Go runtime and process metrics are on the same scrape. Many tenants inflate the `tenant` label. |
+| `GET /readyz` | Readiness. When the cache is disabled, `200` `{"status":"ok","redis":"disabled"}` and Redis is not pinged. When it is enabled, pings Redis within `PROXIE_REDIS_TIMEOUT`. `200` `{"status":"ok","redis":"up"}` when Redis answers, and `200` `{"status":"degraded","redis":"down"}` when it does not. proxie fails open, so a Redis outage must not take every replica out of the load balancer. A failed ping is logged as a warning without the error text, which can repeat the Redis URL. |
+| `GET /metrics` | Prometheus text, scrapable by Grafana or CloudWatch. Counters `proxie_cache_hits_total`, `proxie_cache_misses_total`, `proxie_cache_bypasses_total` and `proxie_errors_total`, plus histogram `proxie_request_duration_seconds`, each with a `tenant` label. When the cache is disabled, every proxied request counts as a bypass. `proxie_errors_total` counts requests proxie failed itself (it could not read, forward or write the response), not an upstream HTTP status that was forwarded. Go runtime and process metrics are on the same scrape. Many tenants inflate the `tenant` label. |
 | `GET /config` | The resolved config as JSON, secrets masked. The same document as `proxie config --json` (`Config.WriteMaskedJSON`, built from `Config.LogValue`). |
 | `GET /tenants` | One object per tenant, sorted by name: `name`, `keys` (the count) and `upstream_url` (password and query removed via `config.RedactURL`). Never the keys or their hashes. |
 
@@ -340,8 +349,9 @@ exactly one `_test.go` next to it.
 ## Delivery
 
 - Multi-stage Dockerfile. Docker Compose (`compose.yaml`) runs tests, lint and a
-  local proxie with Redis and Ollama, so development needs only Docker and Task.
-  Ollama is the local stand-in for a hosted provider: it is not published on
+  local proxie with Ollama, so development needs only Docker and Task. Redis
+  starts with the `cache` profile, for tests and for a local cache. Ollama is
+  the local stand-in for a hosted provider: it is not published on
   the host, and callers reach it only through proxie (`/v1/upstream/...`), the
   same path they would use for Anthropic or OpenAI. The pulled model is
   `smollm2:135m`. A hosted provider is still just a different upstream URL.

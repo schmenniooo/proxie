@@ -4,7 +4,7 @@ version: "3"
 # needed on the host.
 
 vars:
-  GO: COMPOSE_PROGRESS=quiet docker compose run --rm go
+  GO: COMPOSE_PROGRESS=quiet docker compose --profile cache run --rm go
   LINT: COMPOSE_PROGRESS=quiet docker compose run --rm lint
   VERSION:
     sh: git describe --tags --always --dirty 2>/dev/null || echo dev
@@ -45,7 +45,7 @@ tasks:
       - docker compose exec proxie {{.CLI_ARGS}}
 
   run:
-    desc: Run proxie, Redis, and Ollama in the background (settings from .env.proxie, copy .env.proxie.example)
+    desc: Run proxie and Ollama in the background (settings from .env.proxie, copy .env.proxie.example). Redis starts only with the cache profile.
     cmds:
       - docker compose up --build -d proxie
 
@@ -67,9 +67,9 @@ tasks:
         --data "$TEST_BODY"; echo'
 
   down:
-    desc: Stop and remove the proxie and Redis containers
+    desc: Stop and remove the proxie, Ollama, and Redis containers
     cmds:
-      - docker compose down
+      - docker compose --profile cache down
 
   test:
     desc: Run all tests (pass a package or flags after --, e.g. task test -- -run TestProxyForwardsRequest ./internal/server)

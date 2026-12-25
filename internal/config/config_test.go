@@ -71,6 +71,7 @@ func TestLoadDefaults(t *testing.T) {
 	}, cfg.Tenants)
 	assert.Equal(t, "redis://localhost:6379", cfg.RedisURL.String())
 	assert.Empty(t, cfg.RedisPassword)
+	assert.False(t, cfg.CacheEnabled)
 	assert.Equal(t, time.Hour, cfg.CacheTTL)
 	assert.Empty(t, cfg.IgnoreFields)
 	assert.Equal(t, config.DefaultKeyHeaders, cfg.KeyHeaders)
@@ -98,6 +99,7 @@ func TestLoadOverrides(t *testing.T) {
 		"PROXIE_UPSTREAM_URL":              "http://upstream:8000/v1",
 		"PROXIE_REDIS_URL":                 "rediss://cache:6380/2",
 		"PROXIE_REDIS_PASSWORD":            "hunter2",
+		"PROXIE_CACHE_ENABLED":             "true",
 		"PROXIE_CACHE_TTL":                 "15m",
 		"PROXIE_IGNORE_FIELDS":             " user , metadata ,,",
 		"PROXIE_KEY_HEADERS":               "Content-Type, OpenAI-Beta",
@@ -122,6 +124,7 @@ func TestLoadOverrides(t *testing.T) {
 	assert.Equal(t, "http://upstream:8000/v1", cfg.Tenants["acme"].UpstreamURL.String())
 	assert.Equal(t, "rediss://cache:6380/2", cfg.RedisURL.String())
 	assert.Equal(t, "hunter2", cfg.RedisPassword)
+	assert.True(t, cfg.CacheEnabled)
 	assert.Equal(t, 15*time.Minute, cfg.CacheTTL)
 	assert.Equal(t, []string{"user", "metadata"}, cfg.IgnoreFields)
 	assert.Equal(t, []string{"content-type", "openai-beta"}, cfg.KeyHeaders)
@@ -147,16 +150,43 @@ func TestLoadOverrides(t *testing.T) {
 func TestLoadRequiredVars(t *testing.T) {
 	for _, name := range []string{"PROXIE_REDIS_URL"} {
 		t.Run("unset "+name, func(t *testing.T) {
-			_, err := load(t, nil, []string{name})
+			_, err := load(t, map[string]string{"PROXIE_CACHE_ENABLED": "true"}, []string{name})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "--redis-url ($PROXIE_REDIS_URL): required")
 		})
 		t.Run("empty "+name, func(t *testing.T) {
-			_, err := load(t, map[string]string{name: "  "}, nil)
+			_, err := load(t, map[string]string{"PROXIE_CACHE_ENABLED": "true", name: "  "}, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "--redis-url ($PROXIE_REDIS_URL): required")
 		})
 	}
+}
+
+func TestLoadCacheDisabledDoesNotRequireRedis(t *testing.T) {
+	cfg, err := load(t, nil, []string{"PROXIE_REDIS_URL"})
+	require.NoError(t, err)
+
+	assert.False(t, cfg.CacheEnabled)
+	assert.Nil(t, cfg.RedisURL.URL)
+}
+
+func TestLoadCacheDisabledIgnoresRedisSettings(t *testing.T) {
+	cfg, err := load(t, map[string]string{
+		"PROXIE_CACHE_ENABLED":   "false",
+		"PROXIE_REDIS_URL":       "https://localhost:6379",
+		"PROXIE_CACHE_TTL":       "0s",
+		"PROXIE_MAX_ENTRY_BYTES": "0",
+		"PROXIE_REDIS_TIMEOUT":   "-1s",
+	}, nil)
+	require.NoError(t, err)
+
+	assert.False(t, cfg.CacheEnabled)
+}
+
+func TestLoadCacheEnabledRequiresRedis(t *testing.T) {
+	_, err := load(t, map[string]string{"PROXIE_CACHE_ENABLED": "true"}, []string{"PROXIE_REDIS_URL"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--redis-url ($PROXIE_REDIS_URL): required")
 }
 
 func TestLoadRejectsInvalidValues(t *testing.T) {
@@ -169,6 +199,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"PROXIE_SHUTDOWN_TIMEOUT":      "0s",
 		"PROXIE_MAX_REQUEST_BYTES":     "10MB",
 		"PROXIE_MAX_ENTRY_BYTES":       "0",
+		"PROXIE_CACHE_ENABLED":         "maybe",
 		"PROXIE_ADDR":                  "8080",
 		"PROXIE_ADMIN_ADDR":            "localhost",
 		"PROXIE_LOG_LEVEL":             "verbose",
@@ -179,7 +210,11 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 	}
 	for name, value := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := load(t, map[string]string{name: value}, nil)
+			overrides := map[string]string{name: value}
+			if name == "PROXIE_REDIS_URL" || name == "PROXIE_CACHE_TTL" || name == "PROXIE_REDIS_TIMEOUT" || name == "PROXIE_MAX_ENTRY_BYTES" {
+				overrides["PROXIE_CACHE_ENABLED"] = "true"
+			}
+			_, err := load(t, overrides, nil)
 			require.Error(t, err)
 			// Both Kong's parse errors and Complete's name the variable.
 			assert.Contains(t, err.Error(), name)
@@ -188,7 +223,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 }
 
 func TestLoadReportsAllErrors(t *testing.T) {
-	_, err := load(t, map[string]string{"PROXIE_CACHE_TTL": "0s"}, []string{"PROXIE_API_KEY_ACME", "PROXIE_REDIS_URL"})
+	_, err := load(t, map[string]string{"PROXIE_CACHE_ENABLED": "true", "PROXIE_CACHE_TTL": "0s"}, []string{"PROXIE_API_KEY_ACME", "PROXIE_REDIS_URL"})
 	require.Error(t, err)
 
 	assert.Contains(t, err.Error(), "PROXIE_API_KEY_<TENANT>: at least one tenant required")
@@ -197,7 +232,7 @@ func TestLoadReportsAllErrors(t *testing.T) {
 }
 
 func TestLoadInvalidURLErrorHidesPassword(t *testing.T) {
-	_, err := load(t, map[string]string{"PROXIE_REDIS_URL": "redis://:s3cret@host:bad port"}, nil)
+	_, err := load(t, map[string]string{"PROXIE_CACHE_ENABLED": "true", "PROXIE_REDIS_URL": "redis://:s3cret@host:bad port"}, nil)
 	require.Error(t, err)
 
 	assert.NotContains(t, err.Error(), "s3cret")
@@ -238,6 +273,7 @@ func TestConfigLogValueMasksSecrets(t *testing.T) {
 	assert.Contains(t, buf.String(), "api.example.com/v1")
 	assert.Contains(t, buf.String(), `"redis_password_set":true`)
 	assert.Contains(t, buf.String(), `"admin_api_token_set":true`)
+	assert.Contains(t, buf.String(), `"cache_enabled":false`)
 	assert.Contains(t, buf.String(), `"tenants":{"acme":{"keys":2,`)
 	assert.Contains(t, buf.String(), "cache:6379")
 }
@@ -261,6 +297,7 @@ func TestWriteMaskedJSONHidesSecrets(t *testing.T) {
 	var got map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &got))
 	assert.Equal(t, "1h0m0s", got["cache_ttl"])
+	assert.False(t, got["cache_enabled"].(bool))
 	assert.True(t, got["redis_password_set"].(bool))
 	assert.True(t, got["admin_api_token_set"].(bool))
 	assert.InDelta(t, 10485760, got["max_request_bytes"], 0)
@@ -413,7 +450,7 @@ func TestLoadFlagsOverrideEnv(t *testing.T) {
 }
 
 func TestLoadFromFlagsOnly(t *testing.T) {
-	cfg, err := load(t, nil, []string{"PROXIE_UPSTREAM_URL", "PROXIE_REDIS_URL"},
+	cfg, err := load(t, map[string]string{"PROXIE_CACHE_ENABLED": "true"}, []string{"PROXIE_UPSTREAM_URL", "PROXIE_REDIS_URL"},
 		"--upstream-url", "https://flag.example.com", "--redis-url", "redis://flag:6379")
 	require.NoError(t, err)
 
@@ -429,7 +466,7 @@ func TestLoadParseErrorNamesEnvVar(t *testing.T) {
 }
 
 func TestLoadInvalidURLFlagHidesPassword(t *testing.T) {
-	_, err := load(t, nil, nil, "--redis-url", "redis://:s3cret@host:bad port")
+	_, err := load(t, map[string]string{"PROXIE_CACHE_ENABLED": "true"}, nil, "--redis-url", "redis://:s3cret@host:bad port")
 	require.Error(t, err)
 
 	assert.Contains(t, err.Error(), "--redis-url ($PROXIE_REDIS_URL): not a valid URL")

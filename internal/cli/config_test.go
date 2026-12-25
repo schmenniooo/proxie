@@ -55,6 +55,21 @@ func TestConfigMasksSecrets(t *testing.T) {
 	}
 }
 
+func TestConfigWithoutRedisWhenCacheDisabled(t *testing.T) {
+	setEnv(t, map[string]string{
+		"PROXIE_UPSTREAM_URL":    "https://api.example.com",
+		"PROXIE_API_KEY_ACME":    "key-secret",
+		"PROXIE_ADMIN_API_TOKEN": "admin-secret",
+	})
+
+	code, stdout, _ := run(t.Context(), "config", "--json")
+
+	assert.Equal(t, 0, code)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal([]byte(stdout), &got))
+	assert.Equal(t, false, got["cache_enabled"])
+}
+
 func TestConfigInvalid(t *testing.T) {
 	setEnv(t, nil)
 

@@ -16,7 +16,7 @@ import (
 // name is the program name in help and error messages.
 const name = "proxie"
 
-const description = `A caching reverse proxy for LLM APIs.
+const description = `A reverse proxy for LLM APIs, with an optional response cache.
 
 Every flag falls back to the PROXIE_* environment variable shown next to it,
 then to its default. Tenants are configured through the environment only:
@@ -30,7 +30,7 @@ type CLI struct {
 	config.Config `embed:""`
 
 	Serve      ServeCmd   `cmd:"" default:"withargs" help:"Run the proxy (the default when no command is given)."`
-	Doctor     DoctorCmd  `cmd:"" help:"Check the config and its dependencies: Redis, upstreams, log file. Upstreams are checked without a provider key, so 401 or 403 is the expected answer (reachable, auth required)."`
+	Doctor     DoctorCmd  `cmd:"" help:"Check the config and its dependencies: Redis when the cache is enabled, upstreams, log file. Upstreams are checked without a provider key, so 401 or 403 is the expected answer (reachable, auth required)."`
 	ShowConfig ConfigCmd  `cmd:"" name:"config" help:"Print the resolved config with secrets masked."`
 	Version    VersionCmd `cmd:"" help:"Print the version and commit."`
 }

@@ -18,7 +18,8 @@ func TestDoctorInvalidConfigIsAFailedCheck(t *testing.T) {
 	assert.Equal(t, 1, code)
 	assert.Empty(t, stderr)
 	assert.Contains(t, stdout, "fail    config")
-	assert.Contains(t, stdout, "--redis-url ($PROXIE_REDIS_URL): required")
+	assert.Contains(t, stdout, "PROXIE_API_KEY_<TENANT>: at least one tenant required")
+	assert.NotContains(t, stdout, "--redis-url ($PROXIE_REDIS_URL): required")
 }
 
 func TestDoctorUnparsableEnvIsAFailedCheck(t *testing.T) {
@@ -54,6 +55,29 @@ func TestDoctorJSON(t *testing.T) {
 		"config":                      doctor.Pass,
 		"redis":                       doctor.Pass,
 		"redis maxmemory-policy":      doctor.Warn,
+		"upstream http://127.0.0.1:1": doctor.Fail,
+	}, checks)
+}
+
+func TestDoctorSkipsRedisWhenCacheDisabled(t *testing.T) {
+	env := map[string]string{
+		"PROXIE_UPSTREAM_URL":    "http://127.0.0.1:1",
+		"PROXIE_API_KEY_ACME":    "key-secret",
+		"PROXIE_ADMIN_API_TOKEN": "admin-secret",
+	}
+	setEnv(t, env)
+
+	code, stdout, _ := run(t.Context(), "doctor", "--json")
+
+	assert.Equal(t, 1, code, "the upstream check fails")
+	var results []doctor.Result
+	require.NoError(t, json.Unmarshal([]byte(stdout), &results))
+	checks := map[string]string{}
+	for _, r := range results {
+		checks[r.Check] = r.Status
+	}
+	assert.Equal(t, map[string]string{
+		"config":                      doctor.Pass,
 		"upstream http://127.0.0.1:1": doctor.Fail,
 	}, checks)
 }
