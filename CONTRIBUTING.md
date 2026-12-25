@@ -48,13 +48,12 @@ CI runs lint, tests, and an image build on every pull request.
 
 ## Releases
 
-Maintainers cut a release from `main`:
-
-1. Create a semver tag (`1.2.3`, no `v`) on a commit that is on `main`.
-2. Run the **release** workflow on that tag (`workflow_dispatch`).
+Maintainers cut a release by pushing a semver tag (`1.2.3`, no `v`) on a
+commit that is on `main`. That tag push starts the **release** workflow.
 
 The workflow publishes `ghcr.io/schmenniooo/proxie:1.2.3` and `:latest`,
 creates the GitHub release `v1.2.3`, then creates the same tag on `main`
 in the deployments repository. That last step needs the Actions secret
 `GITLAB_TOKEN` and the variable `GITLAB_PROJECT_ID`. If either is missing
-or the GitLab API call fails, the release job fails.
+or the GitLab API call fails, the release job fails. Re-run a failed
+release from the Actions UI, or with `workflow_dispatch` on the same tag.

@@ -351,10 +351,10 @@ exactly one `_test.go` next to it.
   key, loaded only by the curl test container). Keeping them apart means the
   local proxie never holds a provider key, matching production, where callers
   send their own. Both are excluded from the Docker build context.
-- GitHub Actions: tests on pull requests. On a version tag created from `main`
-  the image is built and pushed to the GitHub container registry (ghcr.io),
-  the GitHub release is created, and the same tag is created on `main` in
-  the deployments repository.
+- GitHub Actions: tests on pull requests. Pushing a version tag created from
+  `main` starts the release workflow: the image is built and pushed to the
+  GitHub container registry (ghcr.io), the GitHub release is created, and
+  the same tag is created on `main` in the deployments repository.
 - Work happens on branches and pull requests.
 
 ## Milestones
