@@ -68,6 +68,22 @@ type Config struct {
 
 	Log Log `embed:"" prefix:"log-" group:"Logging"`
 
+	// AuditEnabled turns on identity checks for the audit backend. When
+	// false, CustomerID, AuditBackendURL and AuditIngestKey may stay unset.
+	AuditEnabled bool `name:"audit-enabled" env:"PROXIE_AUDIT_ENABLED" default:"false" help:"Require customer ID, audit backend URL and ingest key."`
+
+	// CustomerID is the customer company. Every proxie tenant of this
+	// process maps to this ID as tenant_id on an audit event. A proxie
+	// tenant is one agent, not the company.
+	CustomerID string `name:"customer-id" env:"PROXIE_CUSTOMER_ID" placeholder:"ID" help:"Customer company ID written as tenant_id on audit events. Required when audit is enabled."`
+
+	// AuditBackendURL is the ingest endpoint of the audit backend.
+	AuditBackendURL URL `name:"audit-backend-url" env:"PROXIE_AUDIT_BACKEND_URL" placeholder:"URL" help:"Audit backend base URL (http/https). Required when audit is enabled."`
+
+	// AuditIngestKey authenticates this process to the audit backend.
+	// Env only, so it never appears on the command line.
+	AuditIngestKey string `kong:"-"`
+
 	// Tenants maps the lowercased tenant name to its settings. Complete
 	// fills it from the PROXIE_API_KEY_<TENANT> variables.
 	Tenants map[string]Tenant `kong:"-"`
@@ -153,6 +169,10 @@ func (c Config) LogValue() slog.Value {
 		slog.String("addr", c.Addr),
 		slog.String("admin_addr", c.AdminAddr),
 		slog.Bool("admin_api_token_set", c.AdminAPIToken != ""),
+		slog.Bool("audit_enabled", c.AuditEnabled),
+		slog.String("customer_id", c.CustomerID),
+		slog.String("audit_backend_url", redactURL(c.AuditBackendURL.URL)),
+		slog.Bool("audit_ingest_key_set", c.AuditIngestKey != ""),
 		slog.String("upstream_timeout", c.UpstreamTimeout.String()),
 		slog.String("stream_first_byte_timeout", c.StreamFirstByteTimeout.String()),
 		slog.String("stream_idle_timeout", c.StreamIdleTimeout.String()),
@@ -217,6 +237,7 @@ func (c *Config) Complete(environ []string) error {
 
 	c.Tenants = v.tenants(c.UpstreamURL)
 	v.adminToken(c)
+	v.audit(c)
 	v.requiredURL("RedisURL", c.RedisURL, "redis", "rediss")
 
 	c.IgnoreFields = cleanList(c.IgnoreFields, false)
@@ -311,6 +332,44 @@ func (v *validator) checkURL(name string, u URL, schemes ...string) bool {
 		return false
 	}
 	return true
+}
+
+// audit loads the audit settings. They are required together when audit is
+// enabled, and Complete reports every missing or invalid one at once. The
+// ingest key is environment only. Errors never repeat a key or a URL.
+func (v *validator) audit(c *Config) {
+	c.CustomerID = strings.TrimSpace(c.CustomerID)
+	c.AuditIngestKey = strings.TrimSpace(v.vars["PROXIE_AUDIT_INGEST_KEY"])
+	if !c.AuditEnabled {
+		if c.AuditBackendURL.URL != nil || c.AuditBackendURL.invalid {
+			v.checkURL(label("AuditBackendURL"), c.AuditBackendURL, "http", "https")
+		}
+		return
+	}
+	if c.CustomerID == "" {
+		v.fail(label("CustomerID"), "required when audit is enabled")
+	}
+	if c.AuditBackendURL.URL == nil && !c.AuditBackendURL.invalid {
+		v.fail(label("AuditBackendURL"), "required when audit is enabled")
+	} else {
+		v.checkURL(label("AuditBackendURL"), c.AuditBackendURL, "http", "https")
+	}
+	const ingest = "PROXIE_AUDIT_INGEST_KEY"
+	if c.AuditIngestKey == "" {
+		v.fail(ingest, "required when audit is enabled")
+		return
+	}
+	if c.AuditIngestKey == c.AdminAPIToken && c.AdminAPIToken != "" {
+		v.fail(ingest, "must not be the admin token")
+	}
+	for _, tenant := range slices.Sorted(maps.Keys(c.Tenants)) {
+		for _, key := range c.Tenants[tenant].Keys {
+			if key == c.AuditIngestKey {
+				v.fail(ingest, "must not be a key of tenant %q", tenant)
+				return
+			}
+		}
+	}
 }
 
 // adminToken loads PROXIE_ADMIN_API_TOKEN. It is required and must not
