@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-proxie is a standalone, provider-agnostic reverse proxy (Go + Gin) that caches LLM API responses in Redis. `docs/design.md` is the source of truth for all design decisions (cache key format, tenancy, streaming, coalescing, timeouts, env vars, milestones). Read it before building anything; most of it is not implemented yet. Currently config, logging, graceful shutdown, the Redis cache (`internal/cache`), proxie key auth (`internal/auth`, enforced on every route by `requireProxieKey`), the Kong CLI (`serve`, `doctor`, `config`, `version`) and the proxy core (`internal/proxy`, everything under `/v1/upstream/` is forwarded to the tenant's upstream) exist.
+proxie is a standalone, provider-agnostic reverse proxy (Go + Gin). The response cache (`PROXIE_CACHE_ENABLED`, default `false`) stores LLM API responses in Redis when enabled; with it off, proxie runs without Redis and every proxied response is `BYPASS`. `docs/design.md` is the source of truth for all design decisions (cache key format, tenancy, streaming, coalescing, timeouts, env vars, milestones). Read it before building anything. Currently config, logging, graceful shutdown, the Redis cache (`internal/cache`), proxie key auth (`internal/auth`, enforced on every route by `requireProxieKey`), the Kong CLI (`serve`, `doctor`, `config`, `version`), the proxy core (`internal/proxy`, everything under `/v1/upstream/` is forwarded to the tenant's upstream), the admin listener and streaming exist.
 
 ## Commands
 
@@ -13,7 +13,7 @@ Use [Task](https://taskfile.dev) (`Taskfile.yml`) instead of calling the Go tool
 ```
 task                                          # list tasks
 task build                                    # proxie Docker image
-task run                                      # proxie + Redis via compose in the background, settings from .env.proxie
+task run                                      # proxie + Ollama via compose in the background, settings from .env.proxie
 task cli -- proxie doctor                     # any command inside the running proxie container (task run first)
 task request                                  # test request through the running proxie, from the TEST_* values in .env.test
 task down                                     # stop the compose containers

@@ -31,6 +31,7 @@ func setEnv(t *testing.T, vars map[string]string) {
 func validEnv(redisAddr string) map[string]string {
 	return map[string]string{
 		"PROXIE_UPSTREAM_URL":    "https://api.example.com",
+		"PROXIE_CACHE_ENABLED":   "true",
 		"PROXIE_REDIS_URL":       "redis://" + redisAddr,
 		"PROXIE_API_KEY_ACME":    "key-secret",
 		"PROXIE_ADMIN_API_TOKEN": "admin-secret",
@@ -49,7 +50,7 @@ func TestRunHelp(t *testing.T) {
 	code, stdout, _ := run(t.Context(), "--help")
 
 	assert.Equal(t, 0, code)
-	for _, want := range []string{"serve", "doctor", "config", "version", "--cache-ttl=1h", "$PROXIE_CACHE_TTL", "--log-level"} {
+	for _, want := range []string{"serve", "doctor", "config", "version", "--cache-enabled", "$PROXIE_CACHE_ENABLED", "--cache-ttl=1h", "$PROXIE_CACHE_TTL", "--log-level"} {
 		assert.Contains(t, stdout, want)
 	}
 }
@@ -71,6 +72,21 @@ func TestRunDefaultsToServe(t *testing.T) {
 
 	assert.Equal(t, 1, code)
 	assert.Contains(t, stderr, "invalid configuration")
+	assert.Contains(t, stderr, "PROXIE_API_KEY_<TENANT>: at least one tenant required")
+	assert.NotContains(t, stderr, "--redis-url ($PROXIE_REDIS_URL): required")
+}
+
+func TestRunCacheEnabledRequiresRedis(t *testing.T) {
+	setEnv(t, map[string]string{
+		"PROXIE_CACHE_ENABLED":   "true",
+		"PROXIE_UPSTREAM_URL":    "https://api.example.com",
+		"PROXIE_API_KEY_ACME":    "key-secret",
+		"PROXIE_ADMIN_API_TOKEN": "admin-secret",
+	})
+
+	code, _, stderr := run(t.Context(), "serve")
+
+	assert.Equal(t, 1, code)
 	assert.Contains(t, stderr, "--redis-url ($PROXIE_REDIS_URL): required")
 }
 

@@ -42,15 +42,16 @@ var tenantName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // on a command line would be visible in the process list.
 type Config struct {
 	UpstreamURL   URL    `name:"upstream-url" env:"PROXIE_UPSTREAM_URL" placeholder:"URL" help:"Default upstream base URL (for example https://api.anthropic.com) for tenants without their own PROXIE_UPSTREAM_URL_<TENANT>. The caller's path after /v1/upstream is appended to it."`
-	RedisURL      URL    `name:"redis-url" env:"PROXIE_REDIS_URL" placeholder:"URL" help:"Redis URL (rediss:// for TLS). Required."`
-	RedisPassword string `name:"redis-password" env:"PROXIE_REDIS_PASSWORD" placeholder:"PASSWORD" help:"Redis password. Prefer the env var, flags show up in the process list."`
+	RedisURL      URL    `name:"redis-url" env:"PROXIE_REDIS_URL" placeholder:"URL" help:"Redis URL (rediss:// for TLS). Required when the cache is enabled."`
+	RedisPassword string `name:"redis-password" env:"PROXIE_REDIS_PASSWORD" placeholder:"PASSWORD" help:"Redis password. Prefer the env var, flags show up in the process list. Ignored when the cache is disabled."`
 
-	CacheTTL     time.Duration `name:"cache-ttl" env:"PROXIE_CACHE_TTL" default:"1h" help:"Entry lifetime."`
+	CacheEnabled bool          `name:"cache-enabled" env:"PROXIE_CACHE_ENABLED" default:"false" help:"Store complete responses in Redis. Off by default; proxie then runs without Redis."`
+	CacheTTL     time.Duration `name:"cache-ttl" env:"PROXIE_CACHE_TTL" default:"1h" help:"Entry lifetime. Ignored when the cache is disabled."`
 	IgnoreFields []string      `name:"ignore-fields" env:"PROXIE_IGNORE_FIELDS" placeholder:"FIELD" help:"Body fields excluded from the cache key."`
 	KeyHeaders   []string      `name:"key-headers" env:"PROXIE_KEY_HEADERS" default:"content-type,anthropic-version,anthropic-beta" placeholder:"HEADER" help:"Header allow-list for the cache key. Set but empty means no headers."`
 
 	MaxRequestBytes int64 `name:"max-request-bytes" env:"PROXIE_MAX_REQUEST_BYTES" default:"10485760" help:"Max request body."`
-	MaxEntryBytes   int64 `name:"max-entry-bytes" env:"PROXIE_MAX_ENTRY_BYTES" default:"10485760" help:"Max stored response."`
+	MaxEntryBytes   int64 `name:"max-entry-bytes" env:"PROXIE_MAX_ENTRY_BYTES" default:"10485760" help:"Max stored response. Ignored when the cache is disabled."`
 
 	Addr      string `name:"addr" env:"PROXIE_ADDR" default:":8080" placeholder:"HOST:PORT" help:"Proxy listen address."`
 	AdminAddr string `name:"admin-addr" env:"PROXIE_ADMIN_ADDR" default:":9090" placeholder:"HOST:PORT" help:"Admin listen address (/healthz, /readyz, /metrics, /config, /tenants). Requires PROXIE_ADMIN_API_TOKEN; do not expose it publicly."`
@@ -63,7 +64,7 @@ type Config struct {
 	UpstreamTimeout        time.Duration `name:"upstream-timeout" env:"PROXIE_UPSTREAM_TIMEOUT" default:"120s" help:"Upstream, non-streaming, total."`
 	StreamFirstByteTimeout time.Duration `name:"stream-first-byte-timeout" env:"PROXIE_STREAM_FIRST_BYTE_TIMEOUT" default:"30s" help:"Upstream, streaming, time to first piece."`
 	StreamIdleTimeout      time.Duration `name:"stream-idle-timeout" env:"PROXIE_STREAM_IDLE_TIMEOUT" default:"30s" help:"Upstream, streaming, max silence between pieces."`
-	RedisTimeout           time.Duration `name:"redis-timeout" env:"PROXIE_REDIS_TIMEOUT" default:"200ms" help:"Redis operation."`
+	RedisTimeout           time.Duration `name:"redis-timeout" env:"PROXIE_REDIS_TIMEOUT" default:"200ms" help:"Redis operation. Ignored when the cache is disabled."`
 	ShutdownTimeout        time.Duration `name:"shutdown-timeout" env:"PROXIE_SHUTDOWN_TIMEOUT" default:"25s" help:"Time in-flight requests get to finish on SIGINT/SIGTERM."`
 
 	Log Log `embed:"" prefix:"log-" group:"Logging"`
@@ -145,6 +146,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Attr{Key: "tenants", Value: slog.GroupValue(tenants...)},
 		slog.String("redis_url", redactURL(c.RedisURL.URL)),
 		slog.Bool("redis_password_set", c.RedisPassword != ""),
+		slog.Bool("cache_enabled", c.CacheEnabled),
 		slog.String("cache_ttl", c.CacheTTL.String()),
 		slog.Any("ignore_fields", c.IgnoreFields),
 		slog.Any("key_headers", c.KeyHeaders),
@@ -217,25 +219,32 @@ func (c *Config) Complete(environ []string) error {
 
 	c.Tenants = v.tenants(c.UpstreamURL)
 	v.adminToken(c)
-	v.requiredURL("RedisURL", c.RedisURL, "redis", "rediss")
+	if c.CacheEnabled {
+		v.requiredURL("RedisURL", c.RedisURL, "redis", "rediss")
+	}
 
 	c.IgnoreFields = cleanList(c.IgnoreFields, false)
 	c.KeyHeaders = cleanList(c.KeyHeaders, true)
 
-	for field, d := range map[string]time.Duration{
-		"CacheTTL":               c.CacheTTL,
+	durations := map[string]time.Duration{
 		"UpstreamTimeout":        c.UpstreamTimeout,
 		"StreamFirstByteTimeout": c.StreamFirstByteTimeout,
 		"StreamIdleTimeout":      c.StreamIdleTimeout,
-		"RedisTimeout":           c.RedisTimeout,
 		"ShutdownTimeout":        c.ShutdownTimeout,
-	} {
+	}
+	if c.CacheEnabled {
+		durations["CacheTTL"] = c.CacheTTL
+		durations["RedisTimeout"] = c.RedisTimeout
+	}
+	for field, d := range durations {
 		if d <= 0 {
 			v.fail(label(field), "must be a positive duration like 30s, got %s", d)
 		}
 	}
 	v.minimum("MaxRequestBytes", c.MaxRequestBytes, 1)
-	v.minimum("MaxEntryBytes", c.MaxEntryBytes, 1)
+	if c.CacheEnabled {
+		v.minimum("MaxEntryBytes", c.MaxEntryBytes, 1)
+	}
 	v.addr("Addr", c.Addr)
 	v.addr("AdminAddr", c.AdminAddr)
 

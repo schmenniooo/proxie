@@ -42,32 +42,41 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 
 	logger.Info("starting proxie", slog.String("version", version), slog.Any("config", *cfg))
 
-	c, err := cache.NewRedis(cache.RedisOptions{
-		URL:      cfg.RedisURL.URL,
-		Password: cfg.RedisPassword,
-		Timeout:  cfg.RedisTimeout,
-	})
-	if err != nil {
-		logger.Error("redis setup failed", slog.Any("error", err))
-		return exitCode(1)
-	}
-	defer func() { _ = c.Close() }()
-	// Fail open: an unreachable Redis only means requests go uncached.
-	if err := c.Ping(ctx); err != nil {
-		logger.Warn("redis unreachable, requests will not be cached until it is back", slog.Any("error", err))
-	}
-
 	fwd := proxy.New(proxy.Options{
 		Timeout:                cfg.UpstreamTimeout,
 		StreamFirstByteTimeout: cfg.StreamFirstByteTimeout,
 		StreamIdleTimeout:      cfg.StreamIdleTimeout,
 	})
-	layer := cache.NewLayer(logger, c, fwd, cache.LayerOptions{
-		TTL:           cfg.CacheTTL,
-		MaxEntryBytes: cfg.MaxEntryBytes,
-		KeyHeaders:    cfg.KeyHeaders,
-		IgnoreFields:  cfg.IgnoreFields,
-	})
+
+	var (
+		trips  server.RoundTripper
+		pinger server.Pinger
+	)
+	if cfg.CacheEnabled {
+		c, err := cache.NewRedis(cache.RedisOptions{
+			URL:      cfg.RedisURL.URL,
+			Password: cfg.RedisPassword,
+			Timeout:  cfg.RedisTimeout,
+		})
+		if err != nil {
+			logger.Error("redis setup failed", slog.Any("error", err))
+			return exitCode(1)
+		}
+		defer func() { _ = c.Close() }()
+		// Fail open: an unreachable Redis only means requests go uncached.
+		if err := c.Ping(ctx); err != nil {
+			logger.Warn("redis unreachable, requests will not be cached until it is back", slog.Any("error", err))
+		}
+		trips = cache.NewLayer(logger, c, fwd, cache.LayerOptions{
+			TTL:           cfg.CacheTTL,
+			MaxEntryBytes: cfg.MaxEntryBytes,
+			KeyHeaders:    cfg.KeyHeaders,
+			IgnoreFields:  cfg.IgnoreFields,
+		})
+		pinger = c
+	} else {
+		trips = server.NewPassThrough(fwd)
+	}
 
 	proxyLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Addr)
 	if err != nil {
@@ -91,11 +100,11 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 	metrics := server.NewMetrics()
 	if err := server.RunAll(ctx, []server.Endpoint{
-		{Listener: proxyLn, Handler: server.New(logger, authenticator, layer, cfg.MaxRequestBytes, metrics)},
+		{Listener: proxyLn, Handler: server.New(logger, authenticator, trips, cfg.MaxRequestBytes, metrics)},
 		{Listener: adminLn, Handler: server.NewAdmin(logger, server.AdminOptions{
 			Config:       cfg,
 			Token:        adminToken,
-			Pinger:       c,
+			Pinger:       pinger,
 			RedisTimeout: cfg.RedisTimeout,
 			Metrics:      metrics,
 		})},

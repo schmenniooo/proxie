@@ -16,7 +16,7 @@ task check           # lint, then test
 task test            # go test ./...
 task lint            # golangci-lint
 task fmt             # gofmt + goimports via golangci-lint
-task run             # proxie + Redis + Ollama in the background
+task run             # proxie + Ollama in the background
 task request         # one test request through the running proxie
 task down            # stop the compose containers
 ```

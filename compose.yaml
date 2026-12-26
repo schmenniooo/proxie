@@ -1,10 +1,12 @@
 # Local development. Use the Taskfile (`task test`, `task lint`, `task run`)
 # instead of calling compose directly.
 #
-# `task run` starts Redis, Ollama, and proxie. Ollama is the local stand-in
-# for a hosted provider (Anthropic, OpenAI): it is not published on the host,
-# and callers reach it only through proxie, the same way they would reach a
-# hosted provider. The model is pulled once into the ollama volume.
+# `task run` starts Ollama and proxie. Redis is optional: it starts with the
+# `cache` profile (`docker compose --profile cache up`) when
+# PROXIE_CACHE_ENABLED=true. Ollama is the local stand-in for a hosted
+# provider (Anthropic, OpenAI): it is not published on the host, and callers
+# reach it only through proxie, the same way they would reach a hosted
+# provider. The model is pulled once into the ollama volume.
 
 name: proxie
 
@@ -29,6 +31,7 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+        required: false
 
   # Same golangci-lint version as CI.
   lint:
@@ -48,6 +51,8 @@ services:
 
   redis:
     image: redis:8.0-alpine
+    # Started for tests and for a local cache (`--profile cache`).
+    profiles: [cache]
     # Same eviction setup production Redis needs (see docs/design.md).
     command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     healthcheck:
@@ -102,15 +107,16 @@ services:
       - path: .env.proxie
         required: false
     environment:
-      PROXIE_REDIS_URL: redis://redis:6379
       PROXIE_ADDR: ":8080"
       # Ollama unless .env.proxie sets a hosted base URL (Task loads that
       # file into this interpolation). The hostname is the compose service.
       PROXIE_UPSTREAM_URL: ${PROXIE_UPSTREAM_URL:-http://ollama:11434}
       PROXIE_API_KEY_DEV: ${PROXIE_API_KEY_DEV:-change-me}
+      # Cache is off unless .env.proxie enables it. Redis then needs the
+      # cache profile and PROXIE_REDIS_URL (see .env.proxie.example).
+      PROXIE_CACHE_ENABLED: ${PROXIE_CACHE_ENABLED:-false}
+      PROXIE_REDIS_URL: ${PROXIE_REDIS_URL:-}
     depends_on:
-      redis:
-        condition: service_healthy
       ollama-pull:
         condition: service_completed_successfully
 

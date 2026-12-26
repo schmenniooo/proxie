@@ -122,6 +122,25 @@ func TestReadyzReportsRedisUp(t *testing.T) {
 	assert.NotContains(t, buf.String(), "redis unreachable")
 }
 
+func TestReadyzReportsRedisDisabledWhenPingerIsNil(t *testing.T) {
+	logger, buf := bufferLogger()
+	cfg := adminConfig(t)
+	token, err := auth.NewAdminToken(cfg.AdminAPIToken)
+	require.NoError(t, err)
+	engine := server.NewAdmin(logger, server.AdminOptions{
+		Config:       cfg,
+		Token:        token,
+		Pinger:       nil,
+		RedisTimeout: time.Second,
+		Metrics:      server.NewMetrics(),
+	})
+	w := adminGet(t, engine, "/readyz")
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, `{"status":"ok","redis":"disabled"}`, w.Body.String())
+	assert.NotContains(t, buf.String(), "redis unreachable")
+}
+
 func TestReadyzDegradedWhenRedisIsDown(t *testing.T) {
 	logger, buf := bufferLogger()
 	w := adminGet(t, newAdmin(t, logger, nil, pingFunc(func(context.Context) error {
