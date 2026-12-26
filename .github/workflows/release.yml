@@ -1,9 +1,10 @@
 name: release
 
-# Starts when a tag is pushed. A semver tag (1.2.3) on main publishes the
-# image, creates the GitHub release named v1.2.3, and creates the same tag
-# on main in the GitLab deployments repo. workflow_dispatch re-runs the
-# same job on an existing tag.
+# Starts when a tag is pushed, which includes publishing a GitHub release
+# with a new tag. A semver tag (1.2.3) on main publishes the image and
+# creates the same tag on main in the GitLab deployments repo. The GitHub
+# release itself is written by hand. workflow_dispatch re-runs the same job
+# on an existing tag.
 on:
   push:
     tags:
@@ -14,7 +15,7 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       packages: write
     steps:
       - name: Require tag <semver>
@@ -54,15 +55,10 @@ jobs:
             VERSION=${{ steps.meta.outputs.version }}
             COMMIT=${{ github.sha }}
           cache-from: type=gha
-      - name: Create GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --verify-tag --title "v$TAG" --generate-notes
       - name: Trigger GitLab deployment
         env:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
-          GITLAB_PROJECT_ID: ${{ vars.GITLAB_PROJECT_ID }}
+          GITLAB_PROJECT_ID: ${{ secrets.GITLAB_PROJECT_ID }}
           TAG: ${{ github.ref_name }}
         run: |
           curl --fail-with-body -sS -X POST \

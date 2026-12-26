@@ -353,8 +353,8 @@ exactly one `_test.go` next to it.
   send their own. Both are excluded from the Docker build context.
 - GitHub Actions: tests on pull requests. Pushing a version tag created from
   `main` starts the release workflow: the image is built and pushed to the
-  GitHub container registry (ghcr.io), the GitHub release is created, and
-  the same tag is created on `main` in the deployments repository.
+  GitHub container registry (ghcr.io), and the same tag is created on `main`
+  in the deployments repository. The GitHub release is written by hand.
 - Work happens on branches and pull requests.
 
 ## Milestones
