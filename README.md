@@ -1,18 +1,18 @@
 # proxie
 
-A reverse proxy for LLM APIs, written in Go + Gin, with an optional
-response cache.
+A prompt caching proxy for LLM APIs, written in Go + Gin.
 
-proxie sits between a caller and an LLM provider. With the cache enabled,
-identical requests are answered from Redis instead of paying the provider
-again. The cache is off by default, so proxie can run without Redis. It is
-provider-agnostic: each tenant forwards to one upstream base URL, and the
-caller still sends the provider key.
+proxie sits between a caller and an LLM provider. Identical requests are
+answered from Redis instead of paying the provider again. The cache is on
+by default and can be turned off with `PROXIE_CACHE_ENABLED=false`, in
+which case proxie runs without Redis. It is provider-agnostic: each tenant
+forwards to one upstream base URL, and the caller still sends the provider
+key.
 
 ```
 caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env var)
                  │
-                 └──▶ Redis (only when PROXIE_CACHE_ENABLED=true)
+                 └──▶ Redis
 ```
 
 Design decisions live in [`docs/design.md`](docs/design.md). How to work on
@@ -20,12 +20,12 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
 
 ## Capabilities
 
-- **Optional response cache.** Off unless `PROXIE_CACHE_ENABLED=true`.
-  Identical `POST` requests with a 2xx response are then stored in Redis
-  and replayed. Errors are never cached. Default TTL is 1 hour. Callers
-  opt out per request with `X-Proxie-Cache: bypass`. Every response
-  carries `X-Proxie-Cache: HIT`, `MISS`, or `BYPASS`. With the cache off,
-  every proxied response is `BYPASS` and Redis is not used.
+- **Response cache.** On by default. Identical `POST` requests with a 2xx
+  response are stored in Redis and replayed. Errors are never cached.
+  Default TTL is 1 hour. Callers opt out per request with
+  `X-Proxie-Cache: bypass`. Every response carries `X-Proxie-Cache: HIT`,
+  `MISS`, or `BYPASS`. Set `PROXIE_CACHE_ENABLED=false` to disable the
+  cache; every proxied response is then `BYPASS` and Redis is not used.
 - **Provider-agnostic proxy.** Point an SDK at
   `http://<proxie>/v1/upstream`. proxie strips that prefix and forwards the
   rest to the tenant's upstream (`https://api.anthropic.com`,
@@ -40,9 +40,10 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
   Streaming requests are not coalesced.
 - **Coalescing.** Concurrent identical non-streaming misses in one process
   share a single upstream call.
-- **Fail open.** If Redis is down or slow, the request is forwarded
-  uncached. `/readyz` stays `200` during a Redis outage so replicas stay
-  in the load balancer.
+- **Fail open after startup.** If Redis becomes down or slow while proxie
+  is running, the request is forwarded uncached. `/readyz` stays `200`
+  during a Redis outage so replicas stay in the load balancer. If Redis
+  is unreachable at startup and the cache is enabled, proxie exits.
 - **CLI.** One binary: `serve`, `doctor`, `config`, `version`.
 - **Admin listener.** Health, readiness, Prometheus metrics, masked
   config, and the tenant list on a separate port. Read-only, token
@@ -70,10 +71,10 @@ curl -sS -D - http://localhost:8080/v1/upstream/v1/chat/completions \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Say hi."}]}'
 ```
 
-With `PROXIE_CACHE_ENABLED=true`, the first identical `POST` is a `MISS`
-and reaches the provider. The next one is a `HIT` and is served from
-Redis. Send `X-Proxie-Cache: bypass` to skip the cache for one request.
-With the cache off (the default), every response is a `BYPASS`.
+The first identical `POST` is a `MISS` and reaches the provider. The next
+one is a `HIT` and is served from Redis. Send `X-Proxie-Cache: bypass` to
+skip the cache for one request. With `PROXIE_CACHE_ENABLED=false`, every
+response is a `BYPASS`.
 
 Images are published to `ghcr.io/schmenniooo/proxie` on a version tag.
 Pin the version (`1.2.3`), never `latest`. Local development uses Docker
@@ -86,8 +87,8 @@ overridden by a flag; see the
 [configuration table](docs/design.md#configuration) or `proxie --help`.
 At least one `PROXIE_API_KEY_<TENANT>` is required, plus an upstream URL
 for every tenant (`PROXIE_UPSTREAM_URL` as the default).
-`PROXIE_CACHE_ENABLED` defaults to `false`. Set it to `true` to cache
-responses; `PROXIE_REDIS_URL` is then required.
+`PROXIE_CACHE_ENABLED` defaults to `true`, and `PROXIE_REDIS_URL` is then
+required. Set the cache to `false` to run without Redis.
 
 Local development only needs Docker and [Task](https://taskfile.dev). It uses
 two env files, each with a committed example that explains it:
@@ -98,14 +99,11 @@ two env files, each with a committed example that explains it:
   including a provider key. Only the curl test container loads it, so that key
   never reaches the proxie container.
 
-Both are gitignored and kept out of the Docker build. `task run` starts proxie
-and Ollama with Docker Compose on port 8080 in the background
-(`task down` stops them). Redis is not started: the cache is off by
-default. To run with the cache, set `PROXIE_CACHE_ENABLED=true` and
-`PROXIE_REDIS_URL=redis://redis:6379` in `.env.proxie`, then
-`docker compose --profile cache up --build -d proxie`. The first run
-downloads the Ollama image and the `smollm2:135m` model (kept in a volume
-after that).
+Both are gitignored and kept out of the Docker build. `task run` starts proxie,
+Redis, and Ollama with Docker Compose on port 8080 in the background
+(`task down` stops them). The first run downloads the Ollama image and the
+`smollm2:135m` model (kept in a volume after that). Set
+`PROXIE_CACHE_ENABLED=false` in `.env.proxie` to run without using Redis.
 
 Ollama stands in for a hosted provider. It is not published on the host.
 Point an SDK at `http://localhost:8080/v1/upstream`; everything after that

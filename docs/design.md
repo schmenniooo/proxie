@@ -1,22 +1,22 @@
 # proxie design
 
-proxie is a standalone reverse proxy for LLM APIs. It sits between a caller
-application and an LLM provider. When the response cache is enabled,
-identical requests are answered from Redis instead of paying the provider
-again. The cache is off by default: proxie then forwards every request and
-does not need Redis.
+proxie is a standalone reverse proxy that caches responses of LLM APIs. It
+sits between a caller application and an LLM provider. Identical requests are
+answered from Redis instead of paying the provider again. The cache is on by
+default and can be turned off with `PROXIE_CACHE_ENABLED=false`; proxie then
+forwards every request and does not need Redis.
 
 ```
 caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env var)
                  │
-                 └──▶ Redis (only when PROXIE_CACHE_ENABLED=true)
+                 └──▶ Redis
 ```
 
 ## Scope
 
-- An optional response cache: identical request, stored response. Off unless
-  `PROXIE_CACHE_ENABLED=true`. Provider-side prompt caching hints (for
-  example Anthropic `cache_control`) are out of scope.
+- A response cache: identical request, stored response. On by default; set
+  `PROXIE_CACHE_ENABLED=false` to disable it. Provider-side prompt caching
+  hints (for example Anthropic `cache_control`) are out of scope.
 - Provider-agnostic. Each tenant forwards to one upstream base URL set by env
   var, with a deployment-wide default. There is no provider-specific code.
 - Standalone microservice. It is not a Gin middleware library.
@@ -158,7 +158,7 @@ never share an entry.
 
 ## Cache semantics
 
-- The cache is off unless `PROXIE_CACHE_ENABLED=true`. With it off, every
+- The cache is on unless `PROXIE_CACHE_ENABLED=false`. With it off, every
   response carries `X-Proxie-Cache: BYPASS`, Redis is not contacted, and
   `PROXIE_REDIS_URL` is not required.
 - Only `POST` requests with a 2xx response are cached. Errors are never cached.
@@ -175,10 +175,12 @@ never share an entry.
 
 ## Failure behavior
 
-- Redis down or slow: fail open. The request is forwarded to the upstream
-  uncached. Redis calls use a short timeout (200ms by default) and are not
-  retried. An unreachable Redis at startup is logged as a warning; proxie
-  starts anyway and connects once Redis is back.
+- Redis down or slow after startup: fail open. The request is forwarded to
+  the upstream uncached. Redis calls use a short timeout (200ms by default)
+  and are not retried.
+- Redis unreachable at startup, with the cache enabled: proxie exits. Caching
+  is the default purpose, so a missing Redis is a failed start, not a warning.
+  With the cache disabled, Redis is not contacted at startup.
 - If proxie itself is down, the fallback to the upstream has to live in the
   caller or the infrastructure (client retry, load balancer). A service that is
   down cannot forward anything.
@@ -242,7 +244,7 @@ only: a secret on a command line would show up in the process list.
 | `PROXIE_API_KEY_<TENANT>` | Proxie key(s) of a tenant | at least one required |
 | `PROXIE_UPSTREAM_URL_<TENANT>` | Base URL the tenant's requests are forwarded to (`http`/`https`), for example `https://api.anthropic.com`, not an endpoint like `.../v1/messages`. The caller's path after `/v1/upstream` is appended (see [Proxying](#proxying)) | `PROXIE_UPSTREAM_URL` |
 | `PROXIE_UPSTREAM_URL` | Default upstream base URL for tenants without their own (same form) | required unless every tenant has one |
-| `PROXIE_CACHE_ENABLED` | Store complete responses in Redis. When `false`, proxie runs without Redis and every proxied response is `BYPASS` | `false` |
+| `PROXIE_CACHE_ENABLED` | Store complete responses in Redis. When `false`, proxie runs without Redis and every proxied response is `BYPASS` | `true` |
 | `PROXIE_REDIS_URL` | Redis URL (`rediss://` for TLS). Ignored when the cache is disabled | required when the cache is enabled |
 | `PROXIE_REDIS_PASSWORD` | Redis password. Ignored when the cache is disabled | empty |
 | `PROXIE_CACHE_TTL` | Entry lifetime. Ignored when the cache is disabled | `1h` |
@@ -349,8 +351,8 @@ exactly one `_test.go` next to it.
 ## Delivery
 
 - Multi-stage Dockerfile. Docker Compose (`compose.yaml`) runs tests, lint and a
-  local proxie with Ollama, so development needs only Docker and Task. Redis
-  starts with the `cache` profile, for tests and for a local cache. Ollama is
+  local proxie with Redis and Ollama, so development needs only Docker and Task.
+  Ollama is
   the local stand-in for a hosted provider: it is not published on
   the host, and callers reach it only through proxie (`/v1/upstream/...`), the
   same path they would use for Anthropic or OpenAI. The pulled model is

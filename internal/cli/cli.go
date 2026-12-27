@@ -16,7 +16,7 @@ import (
 // name is the program name in help and error messages.
 const name = "proxie"
 
-const description = `A reverse proxy for LLM APIs, with an optional response cache.
+const description = `A caching reverse proxy for LLM APIs.
 
 Every flag falls back to the PROXIE_* environment variable shown next to it,
 then to its default. Tenants are configured through the environment only:

@@ -73,7 +73,7 @@ func TestRunDefaultsToServe(t *testing.T) {
 	assert.Equal(t, 1, code)
 	assert.Contains(t, stderr, "invalid configuration")
 	assert.Contains(t, stderr, "PROXIE_API_KEY_<TENANT>: at least one tenant required")
-	assert.NotContains(t, stderr, "--redis-url ($PROXIE_REDIS_URL): required")
+	assert.Contains(t, stderr, "--redis-url ($PROXIE_REDIS_URL): required")
 }
 
 func TestRunCacheEnabledRequiresRedis(t *testing.T) {

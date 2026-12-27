@@ -57,6 +57,7 @@ func TestConfigMasksSecrets(t *testing.T) {
 
 func TestConfigWithoutRedisWhenCacheDisabled(t *testing.T) {
 	setEnv(t, map[string]string{
+		"PROXIE_CACHE_ENABLED":   "false",
 		"PROXIE_UPSTREAM_URL":    "https://api.example.com",
 		"PROXIE_API_KEY_ACME":    "key-secret",
 		"PROXIE_ADMIN_API_TOKEN": "admin-secret",

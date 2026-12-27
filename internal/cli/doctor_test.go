@@ -19,7 +19,7 @@ func TestDoctorInvalidConfigIsAFailedCheck(t *testing.T) {
 	assert.Empty(t, stderr)
 	assert.Contains(t, stdout, "fail    config")
 	assert.Contains(t, stdout, "PROXIE_API_KEY_<TENANT>: at least one tenant required")
-	assert.NotContains(t, stdout, "--redis-url ($PROXIE_REDIS_URL): required")
+	assert.Contains(t, stdout, "--redis-url ($PROXIE_REDIS_URL): required")
 }
 
 func TestDoctorUnparsableEnvIsAFailedCheck(t *testing.T) {
@@ -61,6 +61,7 @@ func TestDoctorJSON(t *testing.T) {
 
 func TestDoctorSkipsRedisWhenCacheDisabled(t *testing.T) {
 	env := map[string]string{
+		"PROXIE_CACHE_ENABLED":   "false",
 		"PROXIE_UPSTREAM_URL":    "http://127.0.0.1:1",
 		"PROXIE_API_KEY_ACME":    "key-secret",
 		"PROXIE_ADMIN_API_TOKEN": "admin-secret",

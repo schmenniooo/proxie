@@ -45,7 +45,7 @@ type Config struct {
 	RedisURL      URL    `name:"redis-url" env:"PROXIE_REDIS_URL" placeholder:"URL" help:"Redis URL (rediss:// for TLS). Required when the cache is enabled."`
 	RedisPassword string `name:"redis-password" env:"PROXIE_REDIS_PASSWORD" placeholder:"PASSWORD" help:"Redis password. Prefer the env var, flags show up in the process list. Ignored when the cache is disabled."`
 
-	CacheEnabled bool          `name:"cache-enabled" env:"PROXIE_CACHE_ENABLED" default:"false" help:"Store complete responses in Redis. Off by default; proxie then runs without Redis."`
+	CacheEnabled bool          `name:"cache-enabled" env:"PROXIE_CACHE_ENABLED" default:"true" help:"Store complete responses in Redis. On by default; set false to run without Redis."`
 	CacheTTL     time.Duration `name:"cache-ttl" env:"PROXIE_CACHE_TTL" default:"1h" help:"Entry lifetime. Ignored when the cache is disabled."`
 	IgnoreFields []string      `name:"ignore-fields" env:"PROXIE_IGNORE_FIELDS" placeholder:"FIELD" help:"Body fields excluded from the cache key."`
 	KeyHeaders   []string      `name:"key-headers" env:"PROXIE_KEY_HEADERS" default:"content-type,anthropic-version,anthropic-beta" placeholder:"HEADER" help:"Header allow-list for the cache key. Set but empty means no headers."`

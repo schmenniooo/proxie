@@ -63,9 +63,11 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 			return exitCode(1)
 		}
 		defer func() { _ = c.Close() }()
-		// Fail open: an unreachable Redis only means requests go uncached.
+		// Caching is the default purpose of proxie: refuse to start if Redis
+		// is not reachable. After startup, Redis errors still fail open.
 		if err := c.Ping(ctx); err != nil {
-			logger.Warn("redis unreachable, requests will not be cached until it is back", slog.Any("error", err))
+			logger.Error("redis unreachable", slog.Any("error", err))
+			return exitCode(1)
 		}
 		trips = cache.NewLayer(logger, c, fwd, cache.LayerOptions{
 			TTL:           cfg.CacheTTL,

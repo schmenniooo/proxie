@@ -71,7 +71,7 @@ func TestLoadDefaults(t *testing.T) {
 	}, cfg.Tenants)
 	assert.Equal(t, "redis://localhost:6379", cfg.RedisURL.String())
 	assert.Empty(t, cfg.RedisPassword)
-	assert.False(t, cfg.CacheEnabled)
+	assert.True(t, cfg.CacheEnabled)
 	assert.Equal(t, time.Hour, cfg.CacheTTL)
 	assert.Empty(t, cfg.IgnoreFields)
 	assert.Equal(t, config.DefaultKeyHeaders, cfg.KeyHeaders)
@@ -163,7 +163,7 @@ func TestLoadRequiredVars(t *testing.T) {
 }
 
 func TestLoadCacheDisabledDoesNotRequireRedis(t *testing.T) {
-	cfg, err := load(t, nil, []string{"PROXIE_REDIS_URL"})
+	cfg, err := load(t, map[string]string{"PROXIE_CACHE_ENABLED": "false"}, []string{"PROXIE_REDIS_URL"})
 	require.NoError(t, err)
 
 	assert.False(t, cfg.CacheEnabled)
@@ -273,7 +273,7 @@ func TestConfigLogValueMasksSecrets(t *testing.T) {
 	assert.Contains(t, buf.String(), "api.example.com/v1")
 	assert.Contains(t, buf.String(), `"redis_password_set":true`)
 	assert.Contains(t, buf.String(), `"admin_api_token_set":true`)
-	assert.Contains(t, buf.String(), `"cache_enabled":false`)
+	assert.Contains(t, buf.String(), `"cache_enabled":true`)
 	assert.Contains(t, buf.String(), `"tenants":{"acme":{"keys":2,`)
 	assert.Contains(t, buf.String(), "cache:6379")
 }
@@ -297,7 +297,7 @@ func TestWriteMaskedJSONHidesSecrets(t *testing.T) {
 	var got map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &got))
 	assert.Equal(t, "1h0m0s", got["cache_ttl"])
-	assert.False(t, got["cache_enabled"].(bool))
+	assert.True(t, got["cache_enabled"].(bool))
 	assert.True(t, got["redis_password_set"].(bool))
 	assert.True(t, got["admin_api_token_set"].(bool))
 	assert.InDelta(t, 10485760, got["max_request_bytes"], 0)
