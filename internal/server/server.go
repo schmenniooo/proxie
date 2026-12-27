@@ -3,6 +3,7 @@ package server
 
 import (
 	"log/slog"
+	"net/url"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -13,14 +14,20 @@ import (
 // New returns a Gin engine with middleware and all routes registered. Every
 // route requires a valid proxie key. After the key check, IdentityFrom
 // holds the tenant and agent resolved from that key. Requests under
-// /v1/upstream are served by trips, which answers from the cache or the
-// tenant's upstream. Request bodies above maxRequestBytes are streamed
-// through and not cached. metrics records those requests; nil records
-// nothing.
+// /v1/upstream and the provider prefixes are served by trips, which
+// answers from the cache or the resolved upstream. Request bodies above
+// maxRequestBytes are streamed through and not cached. metrics records
+// those requests; nil records nothing.
 func New(logger *slog.Logger, a *auth.Authenticator, trips RoundTripper, maxRequestBytes int64, metrics *Metrics) *gin.Engine {
+	return NewWithBuiltIns(logger, a, trips, maxRequestBytes, metrics, nil)
+}
+
+// NewWithBuiltIns is New with the built-in provider base URLs replaced. A
+// nil map uses the defaults. Tests point the prefixes at local servers.
+func NewWithBuiltIns(logger *slog.Logger, a *auth.Authenticator, trips RoundTripper, maxRequestBytes int64, metrics *Metrics, builtIns map[string]*url.URL) *gin.Engine {
 	r := gin.New()
 	r.Use(accessLog(logger), recovery(logger), defaultCacheStatus(), requireProxieKey(a))
-	registerRoutes(r, proxyHandler(logger, trips, maxRequestBytes, metrics))
+	registerRoutes(r, proxyHandler(logger, trips, maxRequestBytes, metrics, builtIns))
 	return r
 }
 

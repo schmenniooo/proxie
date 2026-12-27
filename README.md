@@ -5,12 +5,12 @@ A prompt caching proxy for LLM APIs, written in Go + Gin.
 proxie sits between a caller and an LLM provider. Identical requests are
 answered from Redis instead of paying the provider again. The cache is on
 by default and can be turned off with `PROXIE_CACHE_ENABLED=false`, in
-which case proxie runs without Redis. It is provider-agnostic: each tenant
-forwards to one upstream base URL, and the caller still sends the provider
-key.
+which case proxie runs without Redis. Callers can target a built-in
+provider host by path, or a tenant can keep one custom upstream URL. The
+caller still sends the provider key.
 
 ```
-caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env var)
+caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstream)
                  │
                  └──▶ Redis
 ```
@@ -26,11 +26,15 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
   `X-Proxie-Cache: bypass`. Every response carries `X-Proxie-Cache: HIT`,
   `MISS`, or `BYPASS`. Set `PROXIE_CACHE_ENABLED=false` to disable the
   cache; every proxied response is then `BYPASS` and Redis is not used.
-- **Provider-agnostic proxy.** Point an SDK at
-  `http://<proxie>/v1/upstream`. proxie strips that prefix and forwards the
-  rest to the tenant's upstream (`https://api.anthropic.com`,
-  `https://api.openai.com`, a local model, or any other `http`/`https`
-  base URL). The same tenant can call any endpoint of its provider.
+- **Path-based provider routing.** Point an SDK at
+  `http://<proxie>/v1/openai`, `/v1/anthropic` or `/v1/gemini`. proxie
+  strips that prefix and forwards the rest to the matching host
+  (`https://api.openai.com`, `https://api.anthropic.com`,
+  `https://generativelanguage.googleapis.com`). `/v1/upstream` still works
+  with a configured upstream. A tenant or default custom upstream
+  (`PROXIE_UPSTREAM_URL_<TENANT>` or `PROXIE_UPSTREAM_URL`) takes
+  precedence, for Azure OpenAI, a local model, or any other `http`/`https`
+  base URL. The same tenant can call any endpoint of its provider.
 - **Multi-tenant auth.** Callers send `X-Proxie-Key`. Each tenant has its
   own keys and optional upstream URL. Keys stay in the environment, are
   compared as hashes, and are never logged. proxie never holds provider
@@ -62,14 +66,14 @@ Callers keep their usual provider request. They change the base URL and
 add the proxie key:
 
 ```
-SDK base URL     http://localhost:8080/v1/upstream
-SDK request      POST http://localhost:8080/v1/upstream/v1/chat/completions
+SDK base URL     http://localhost:8080/v1/openai
+SDK request      POST http://localhost:8080/v1/openai/v1/chat/completions
 proxie key       X-Proxie-Key: <tenant key>
 provider key     Authorization or x-api-key, as the provider expects
 ```
 
 ```
-curl -sS -D - http://localhost:8080/v1/upstream/v1/chat/completions \
+curl -sS -D - http://localhost:8080/v1/openai/v1/chat/completions \
   -H "X-Proxie-Key: $PROXIE_KEY" \
   -H "Authorization: Bearer $PROVIDER_KEY" \
   -H "content-type: application/json" \
@@ -79,7 +83,8 @@ curl -sS -D - http://localhost:8080/v1/upstream/v1/chat/completions \
 The first identical `POST` is a `MISS` and reaches the provider. The next
 one is a `HIT` and is served from Redis. Send `X-Proxie-Cache: bypass` to
 skip the cache for one request. With `PROXIE_CACHE_ENABLED=false`, every
-response is a `BYPASS`.
+response is a `BYPASS`. `/v1/upstream` remains available when a custom
+upstream URL is configured.
 
 Images are published to `ghcr.io/schmenniooo/proxie` on a version tag.
 Pin the version (`1.2.3`), never `latest`. Local development uses Docker
@@ -90,8 +95,9 @@ Compose, below.
 proxie is configured through environment variables, each of which can be
 overridden by a flag; see the
 [configuration table](docs/design.md#configuration) or `proxie --help`.
-At least one `PROXIE_API_KEY_<TENANT>` is required, plus an upstream URL
-for every tenant (`PROXIE_UPSTREAM_URL` as the default).
+At least one `PROXIE_API_KEY_<TENANT>` is required. A custom upstream URL
+is optional: without one, the provider path prefixes use the built-in
+hosts.
 `PROXIE_CACHE_ENABLED` defaults to `true`, and `PROXIE_REDIS_URL` is then
 required. Set the cache to `false` to run without Redis.
 
@@ -111,13 +117,13 @@ Redis, and Ollama with Docker Compose on port 8080 in the background
 `PROXIE_CACHE_ENABLED=false` in `.env.proxie` to run without using Redis.
 
 Ollama stands in for a hosted provider. It is not published on the host.
-Point an SDK at `http://localhost:8080/v1/upstream`; everything after that
-prefix is forwarded to the tenant's upstream, which by default is
-`http://ollama:11434` inside the compose network. An OpenAI-compatible client
-then calls `/v1/chat/completions` and proxie forwards that to Ollama, the same
-shape as pointing the client at Anthropic or OpenAI in production. Set
-`PROXIE_UPSTREAM_URL` in `.env.proxie` to a hosted base URL (for example
-`https://api.anthropic.com`) when the request should go there instead.
+`.env.proxie` sets `PROXIE_UPSTREAM_URL=http://ollama:11434`, so every
+proxy prefix, including `/v1/openai`, goes to Ollama. Point an SDK at
+`http://localhost:8080/v1/upstream` or `/v1/openai`; everything after that
+prefix is forwarded to the custom upstream. An OpenAI-compatible client
+then calls `/v1/chat/completions`. Unset `PROXIE_UPSTREAM_URL` to send
+`/v1/openai`, `/v1/anthropic` and `/v1/gemini` to the built-in hosts, or
+point it at a hosted base URL (for example `https://api.anthropic.com`).
 `task request` sends one such call from `.env.test`. `task test` and
 `task lint` run in containers too, and they do not start Ollama.
 

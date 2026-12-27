@@ -155,6 +155,33 @@ func newPassThroughServer(t *testing.T, logger *slog.Logger, rawURL string, time
 	return server.New(logger, a, server.NewPassThrough(fwd), maxRequestBytes, metrics)
 }
 
+// newServerWithBuiltIns returns the engine whose built-in provider prefixes
+// point at builtIns. An empty customURL leaves the tenant without an
+// upstream, so provider prefixes use the built-in hosts.
+func newServerWithBuiltIns(t *testing.T, customURL string, builtIns map[string]string) *gin.Engine {
+	t.Helper()
+	tenant := config.Tenant{Name: "acme", Keys: []string{testKey}}
+	if customURL != "" {
+		u, err := url.Parse(customURL)
+		require.NoError(t, err)
+		tenant.UpstreamURL = u
+	}
+	a, err := auth.New(map[string]config.Tenant{"acme": tenant})
+	require.NoError(t, err)
+	parsed := map[string]*url.URL{}
+	for prefix, raw := range builtIns {
+		u, err := url.Parse(raw)
+		require.NoError(t, err)
+		parsed[prefix] = u
+	}
+	layer := cache.NewLayer(discard(), newMemCache(), proxy.New(proxy.Options{Timeout: defaultTimeout}), cache.LayerOptions{
+		TTL:           time.Hour,
+		MaxEntryBytes: defaultMaxEntryBytes,
+		KeyHeaders:    config.DefaultKeyHeaders,
+	})
+	return server.NewWithBuiltIns(discard(), a, layer, defaultMaxRequestBytes, server.NewMetrics(), parsed)
+}
+
 // newRequest returns a request that carries testKey.
 func newRequest(t *testing.T, method, target string) *http.Request {
 	t.Helper()
