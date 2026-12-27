@@ -2,223 +2,130 @@ package tenants
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/config"
 )
 
-var tenantName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-
-// Info is one tenant as the admin API lists it. APIKey is set only on
-// create and rotate, and only in that response.
+// Info is one caller as the admin API lists it.
 type Info struct {
 	Name        string `json:"name"`
 	Keys        int    `json:"keys"`
 	UpstreamURL string `json:"upstream_url"`
 	Source      string `json:"source"`
-	APIKey      string `json:"api_key,omitempty"`
 }
 
-// Directory is the live tenant set: environment tenants plus the store.
+// Directory resolves callers from the environment or from the read-only
+// store. Store mode ignores environment tenants.
 type Directory struct {
-	mu              sync.Mutex
 	env             map[string]config.Tenant
-	stored          map[string]Record
 	auth            *auth.Authenticator
 	store           Store
 	defaultUpstream *url.URL
-	adminHash       [32]byte
 }
 
-// NewDirectory indexes env tenants and, when store is set, the persisted
-// tenants. A stored name or key that collides with the environment fails
-// startup. Errors never repeat a key.
-func NewDirectory(ctx context.Context, env map[string]config.Tenant, store Store, defaultUpstream *url.URL, adminToken string) (*Directory, error) {
-	authenticator, err := auth.New(env)
+// NewDirectory indexes env tenants when store is nil. When store is set,
+// callers are read from the store on each request and env is ignored.
+// Startup fails if the store cannot be listed. Errors never repeat a key.
+func NewDirectory(ctx context.Context, env map[string]config.Tenant, store Store, defaultUpstream *url.URL) (*Directory, error) {
+	d := &Directory{
+		env:             maps.Clone(env),
+		store:           store,
+		defaultUpstream: defaultUpstream,
+	}
+	if store != nil {
+		if _, err := store.List(ctx); err != nil {
+			return nil, fmt.Errorf("load tenant store: %w", err)
+		}
+		return d, nil
+	}
+	if d.env == nil {
+		d.env = map[string]config.Tenant{}
+	}
+	authenticator, err := auth.New(d.env)
 	if err != nil {
 		return nil, err
 	}
-	d := &Directory{
-		env:             maps.Clone(env),
-		stored:          map[string]Record{},
-		auth:            authenticator,
-		store:           store,
-		defaultUpstream: defaultUpstream,
-		adminHash:       auth.HashKey(adminToken),
-	}
-	if store == nil {
-		return d, nil
-	}
-	recs, err := store.List(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("load tenant store: %w", err)
-	}
-	for _, rec := range recs {
-		if err := d.adopt(rec); err != nil {
-			return nil, err
-		}
-	}
+	d.auth = authenticator
 	return d, nil
 }
 
-func (d *Directory) adopt(rec Record) error {
-	if _, exists := d.env[rec.Name]; exists {
-		return fmt.Errorf("stored tenant %q conflicts with an environment tenant", rec.Name)
+// Resolve returns the caller that owns key. A missing or unknown key is
+// not an error. A store failure is returned so auth can fail closed.
+func (d *Directory) Resolve(ctx context.Context, key string) (config.Tenant, auth.Identity, bool, error) {
+	if d == nil || key == "" {
+		return config.Tenant{}, auth.Identity{}, false, nil
 	}
-	if len(rec.KeyHash) != HashSize {
-		return fmt.Errorf("stored tenant %q has an invalid key hash", rec.Name)
+	if d.store == nil {
+		tenant, ok := d.auth.Lookup(key)
+		if !ok {
+			return config.Tenant{}, auth.Identity{}, false, nil
+		}
+		id, ok := d.auth.Identity(key)
+		if !ok {
+			return config.Tenant{}, auth.Identity{}, false, nil
+		}
+		return tenant, id, true, nil
 	}
-	var hash [32]byte
-	copy(hash[:], rec.KeyHash)
-	if hash == d.adminHash {
-		return fmt.Errorf("stored tenant %q uses the admin token as its key", rec.Name)
-	}
-	u, err := parseOptionalUpstream(rec.UpstreamURL)
+
+	rec, err := d.store.LookupHash(ctx, hashOf(key))
 	if err != nil {
-		return fmt.Errorf("stored tenant %q has an invalid upstream URL", rec.Name)
+		if errors.Is(err, ErrNotFound) {
+			return config.Tenant{}, auth.Identity{}, false, nil
+		}
+		return config.Tenant{}, auth.Identity{}, false, err
 	}
-	if err := d.auth.PutHashed(config.Tenant{Name: rec.Name, UpstreamURL: u}, [][32]byte{hash}); err != nil {
-		return err
+	tenant, err := d.tenantFromRecord(rec)
+	if err != nil {
+		return config.Tenant{}, auth.Identity{}, false, err
 	}
-	d.stored[rec.Name] = rec
-	return nil
+	return tenant, auth.Identity{TenantID: rec.OrganisationID, AgentID: rec.CallerAppID}, true, nil
 }
 
-// Auth is the live key index used by the proxy.
-func (d *Directory) Auth() *auth.Authenticator { return d.auth }
-
-// List returns every tenant, environment and stored, sorted by name.
-func (d *Directory) List() []Info {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	out := make([]Info, 0, len(d.env)+len(d.stored))
-	for _, name := range slices.Sorted(maps.Keys(d.env)) {
-		t := d.env[name]
-		out = append(out, Info{
-			Name:        name,
-			Keys:        len(t.Keys),
-			UpstreamURL: config.RedactURL(t.UpstreamURL),
-			Source:      "env",
-		})
+// List returns the current callers. Environment mode uses the startup
+// snapshot. Store mode reads Postgres.
+func (d *Directory) List(ctx context.Context) ([]Info, error) {
+	if d == nil {
+		return nil, nil
 	}
-	for _, name := range slices.Sorted(maps.Keys(d.stored)) {
-		rec := d.stored[name]
+	if d.store == nil {
+		out := make([]Info, 0, len(d.env))
+		for _, name := range slices.Sorted(maps.Keys(d.env)) {
+			t := d.env[name]
+			out = append(out, Info{
+				Name:        name,
+				Keys:        len(t.Keys),
+				UpstreamURL: config.RedactURL(t.UpstreamURL),
+				Source:      "env",
+			})
+		}
+		return out, nil
+	}
+	recs, err := d.store.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Info, 0, len(recs))
+	for _, rec := range recs {
 		u, _ := parseOptionalUpstream(rec.UpstreamURL)
+		if u == nil {
+			u = d.defaultUpstream
+		}
 		out = append(out, Info{
-			Name:        name,
+			Name:        rec.CallerAppID,
 			Keys:        1,
 			UpstreamURL: config.RedactURL(u),
 			Source:      "store",
 		})
 	}
 	slices.SortFunc(out, func(a, b Info) int { return strings.Compare(a.Name, b.Name) })
-	return out
-}
-
-// Create persists a new tenant and returns its plaintext API key once.
-func (d *Directory) Create(ctx context.Context, name, upstream string) (Info, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.store == nil {
-		return Info{}, ErrNoStore
-	}
-	name, err := normalizeName(name)
-	if err != nil {
-		return Info{}, err
-	}
-	if _, exists := d.env[name]; exists {
-		return Info{}, ErrExists
-	}
-	if _, exists := d.stored[name]; exists {
-		return Info{}, ErrExists
-	}
-	u, err := d.resolveUpstream(upstream)
-	if err != nil {
-		return Info{}, err
-	}
-	key, hash, err := d.newKey()
-	if err != nil {
-		return Info{}, err
-	}
-	upstreamURL := ""
-	if u != nil {
-		upstreamURL = u.String()
-	}
-	rec := Record{Name: name, KeyHash: hash[:], UpstreamURL: upstreamURL}
-	if err := d.store.Create(ctx, rec); err != nil {
-		return Info{}, err
-	}
-	if err := d.auth.PutHashed(config.Tenant{Name: name, UpstreamURL: u}, [][32]byte{hash}); err != nil {
-		_ = d.store.Delete(ctx, name)
-		return Info{}, err
-	}
-	d.stored[name] = rec
-	return Info{Name: name, Keys: 1, UpstreamURL: config.RedactURL(u), Source: "store", APIKey: key}, nil
-}
-
-// Rotate replaces a stored tenant's API key and returns the new plaintext once.
-func (d *Directory) Rotate(ctx context.Context, name string) (Info, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.store == nil {
-		return Info{}, ErrNoStore
-	}
-	name = strings.ToLower(strings.TrimSpace(name))
-	if _, env := d.env[name]; env {
-		return Info{}, ErrEnvManaged
-	}
-	rec, ok := d.stored[name]
-	if !ok {
-		return Info{}, ErrNotFound
-	}
-	key, hash, err := d.newKey()
-	if err != nil {
-		return Info{}, err
-	}
-	if err := d.store.UpdateKey(ctx, name, hash[:]); err != nil {
-		return Info{}, err
-	}
-	u, err := parseOptionalUpstream(rec.UpstreamURL)
-	if err != nil {
-		return Info{}, err
-	}
-	if err := d.auth.PutHashed(config.Tenant{Name: name, UpstreamURL: u}, [][32]byte{hash}); err != nil {
-		return Info{}, err
-	}
-	rec.KeyHash = hash[:]
-	d.stored[name] = rec
-	return Info{Name: name, Keys: 1, UpstreamURL: config.RedactURL(u), Source: "store", APIKey: key}, nil
-}
-
-// Delete revokes a stored tenant and its key.
-func (d *Directory) Delete(ctx context.Context, name string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.store == nil {
-		return ErrNoStore
-	}
-	name = strings.ToLower(strings.TrimSpace(name))
-	if _, env := d.env[name]; env {
-		return ErrEnvManaged
-	}
-	if _, ok := d.stored[name]; !ok {
-		return ErrNotFound
-	}
-	if err := d.store.Delete(ctx, name); err != nil {
-		return err
-	}
-	d.auth.Remove(name)
-	delete(d.stored, name)
-	return nil
+	return out, nil
 }
 
 // Close closes the store, if any.
@@ -229,39 +136,25 @@ func (d *Directory) Close() error {
 	return d.store.Close()
 }
 
-func (d *Directory) resolveUpstream(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return d.defaultUpstream, nil
+func (d *Directory) tenantFromRecord(rec Record) (config.Tenant, error) {
+	u, err := parseOptionalUpstream(rec.UpstreamURL)
+	if err != nil {
+		return config.Tenant{}, fmt.Errorf("stored caller %q has an invalid upstream URL", rec.CallerAppID)
 	}
-	return parseUpstream(raw)
+	if u == nil {
+		u = d.defaultUpstream
+	}
+	return config.Tenant{
+		Name:           rec.OrganisationID,
+		OrganisationID: rec.OrganisationID,
+		CallerAppID:    rec.CallerAppID,
+		UpstreamURL:    u,
+	}, nil
 }
 
-func (d *Directory) newKey() (string, [32]byte, error) {
-	for range 8 {
-		var buf [32]byte
-		if _, err := rand.Read(buf[:]); err != nil {
-			return "", [32]byte{}, err
-		}
-		key := hex.EncodeToString(buf[:])
-		hash := auth.HashKey(key)
-		if hash == d.adminHash {
-			continue
-		}
-		if _, taken := d.auth.LookupHash(hash); taken {
-			continue
-		}
-		return key, hash, nil
-	}
-	return "", [32]byte{}, fmt.Errorf("could not generate a unique api key")
-}
-
-func normalizeName(name string) (string, error) {
-	name = strings.TrimSpace(name)
-	if !tenantName.MatchString(name) {
-		return "", fmt.Errorf("tenant name may only contain letters, digits, - and _")
-	}
-	return strings.ToLower(name), nil
+func hashOf(key string) []byte {
+	sum := auth.HashKey(key)
+	return sum[:]
 }
 
 func parseOptionalUpstream(raw string) (*url.URL, error) {

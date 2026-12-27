@@ -35,18 +35,17 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
   (`PROXIE_UPSTREAM_URL_<TENANT>` or `PROXIE_UPSTREAM_URL`) takes
   precedence, for Azure OpenAI, a local model, or any other `http`/`https`
   base URL. The same tenant can call any endpoint of its provider.
-- **Multi-tenant auth.** Callers send `X-Proxie-Key`. Each tenant has its
-  own keys and optional upstream URL. Environment keys stay in
-  `PROXIE_API_KEY_<TENANT>`. With `PROXIE_TENANT_STORE_URL` set, the admin API
-  can create more tenants at runtime; only key hashes are stored, and the
-  plaintext key is returned once. Keys are compared as hashes and never
+- **Multi-tenant auth.** Callers send `X-Proxie-Key`. With audit off,
+  environment keys stay in `PROXIE_API_KEY_<TENANT>`. With
+  `PROXIE_AUDIT_ENABLED=true`, proxie ignores those env keys and looks the
+  key hash up in Postgres (`PROXIE_TENANT_STORE_URL`). Ephor writes that
+  database; proxie only reads it. Keys are compared as hashes and never
   logged. proxie never holds provider keys: `Authorization` and `x-api-key`
   are forwarded untouched.
-- **Caller identity.** One proxie key is one agent. The key lookup
-  resolves the tenant that owns it. After the key check, a request
-  carries `tenant_id` and `agent_id` from that tenant for audit events.
-  The caller cannot set those values, and the request path does not
-  change them.
+- **Caller identity.** One proxie key is one agent. With audit off,
+  `tenant_id` and `agent_id` are the env tenant name. With audit on, they
+  are the organisation id and caller app id from the store row. The caller
+  cannot set those values, and the request path does not change them.
 - **Streaming.** `Content-Type: text/event-stream` responses are passed
   through as they arrive. A stream is stored only after a clean 2xx end.
   Streaming requests are not coalesced.
@@ -182,11 +181,9 @@ tenant key: it authorizes every admin endpoint. Do not publish the port.
 `task run` does not map it. Probe `/healthz` and `/readyz`, and scrape
 `/metrics`, from a private network.
 
-Set `PROXIE_TENANT_STORE_URL` to a dedicated Postgres database to manage
-tenants at runtime: `POST /admin/tenants`, `GET /admin/tenants`,
-`POST /admin/tenants/:id/rotate-key`, `DELETE /admin/tenants/:id`. Create
-and rotate return the plaintext key once. Environment tenants stay in
-place and cannot be changed through this API.
+`GET /tenants` is read-only. With audit off it lists environment tenants.
+With audit on it lists the current Postgres callers. Create, rotate and
+revoke belong to Ephor.
 
 `/healthz` does not check Redis, so a Redis outage does not restart proxie.
 When the cache is disabled, `/readyz` reports `"redis": "disabled"` and

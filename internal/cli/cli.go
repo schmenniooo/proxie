@@ -19,12 +19,13 @@ const name = "proxie"
 const description = `A caching reverse proxy for LLM APIs.
 
 Every flag falls back to the PROXIE_* environment variable shown next to it,
-then to its default. Environment tenants use PROXIE_API_KEY_<TENANT>
+then to its default. When audit is off, environment tenants use PROXIE_API_KEY_<TENANT>
 (comma-separated keys) and optionally PROXIE_UPSTREAM_URL_<TENANT>.
-PROXIE_TENANT_STORE_URL enables runtime tenant management on the admin
-listener. The admin listener uses PROXIE_ADMIN_API_TOKEN, environment
-only. It is not a tenant key. The API key resolves the tenant and the
-agent. PROXIE_AUDIT_INGEST_KEY is environment only.`
+When PROXIE_AUDIT_ENABLED is true, callers come from the read-only
+Postgres directory at PROXIE_TENANT_STORE_URL. The admin listener uses
+PROXIE_ADMIN_API_TOKEN, environment only. It is not a tenant key. The
+API key resolves the tenant and the agent. PROXIE_AUDIT_INGEST_KEY is
+environment only.`
 
 // CLI is the root command. The embedded config makes every setting a flag
 // that all commands share.

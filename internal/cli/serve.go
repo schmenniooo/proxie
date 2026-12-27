@@ -28,7 +28,7 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 
 	var store tenants.Store
-	if cfg.TenantStoreURL.URL != nil {
+	if cfg.AuditEnabled {
 		pg, err := tenants.OpenPostgres(ctx, cfg.TenantStoreURL.String())
 		if err != nil {
 			return fmt.Errorf("invalid configuration:\n%w", err)
@@ -36,11 +36,10 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		defer func() { _ = pg.Close() }()
 		store = pg
 	}
-	directory, err := tenants.NewDirectory(ctx, cfg.Tenants, store, cfg.UpstreamURL.URL, cfg.AdminAPIToken)
+	directory, err := tenants.NewDirectory(ctx, cfg.Tenants, store, cfg.UpstreamURL.URL)
 	if err != nil {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
-	authenticator := directory.Auth()
 
 	logger, logFile, err := logging.New(cfg.Log, stdout)
 	if err != nil {
@@ -113,7 +112,7 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 	metrics := server.NewMetrics()
 	if err := server.RunAll(ctx, []server.Endpoint{
-		{Listener: proxyLn, Handler: server.New(logger, authenticator, trips, cfg.MaxRequestBytes, metrics)},
+		{Listener: proxyLn, Handler: server.New(logger, directory, trips, cfg.MaxRequestBytes, metrics)},
 		{Listener: adminLn, Handler: server.NewAdmin(logger, server.AdminOptions{
 			Config:       cfg,
 			Token:        adminToken,

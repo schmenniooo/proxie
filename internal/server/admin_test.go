@@ -327,7 +327,7 @@ func TestAdminConfigAndTenantsHideSecrets(t *testing.T) {
 	engine := newAdmin(t, nil, nil, nil, 0)
 	sum := sha256.Sum256([]byte("keysecret1"))
 	hash := hex.EncodeToString(sum[:])
-	for _, path := range []string{"/config", "/tenants", "/admin/tenants", "/healthz", "/readyz", "/metrics"} {
+	for _, path := range []string{"/config", "/tenants", "/healthz", "/readyz", "/metrics"} {
 		body := adminGet(t, engine, path+"?key=querysecret").Body.String()
 		for _, secret := range []string{"keysecret1", "keysecret2", "zetasecret", "upstreamsecret", "querysecret", "urlsecret", "envsecret", adminToken, hash} {
 			assert.NotContains(t, body, secret, path)
@@ -342,13 +342,15 @@ func lockAdminTenantStore(t *testing.T, raw string) {
 	_, err = db.ExecContext(t.Context(), `SELECT pg_advisory_lock(8742301)`)
 	require.NoError(t, err)
 	_, err = db.ExecContext(t.Context(), `
-		CREATE TABLE IF NOT EXISTS tenants (
-			name TEXT PRIMARY KEY,
-			key_hash BYTEA NOT NULL,
-			upstream_url TEXT NOT NULL
+		CREATE TABLE IF NOT EXISTS caller_apps (
+			organisation_id TEXT NOT NULL,
+			caller_app_id TEXT NOT NULL,
+			key_hash BYTEA NOT NULL UNIQUE,
+			upstream_url TEXT NOT NULL DEFAULT '',
+			revoked BOOLEAN NOT NULL DEFAULT false
 		)`)
 	require.NoError(t, err)
-	_, err = db.ExecContext(t.Context(), `DELETE FROM tenants`)
+	_, err = db.ExecContext(t.Context(), `DELETE FROM caller_apps`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_, _ = db.ExecContext(t.Context(), `SELECT pg_advisory_unlock(8742301)`)
@@ -380,11 +382,12 @@ func newAdminWithStore(t *testing.T, logger *slog.Logger) (*gin.Engine, *tenants
 	lockAdminTenantStore(t, raw)
 	store, err := tenants.OpenPostgres(t.Context(), raw)
 	require.NoError(t, err)
-	dir, err := tenants.NewDirectory(t.Context(), cfg.Tenants, store, u, cfg.AdminAPIToken)
+	dir, err := tenants.NewDirectory(t.Context(), nil, store, u)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dir.Close() })
 	token, err := auth.NewAdminToken(cfg.AdminAPIToken)
 	require.NoError(t, err)
+	cfg.AuditEnabled = true
 	admin := server.NewAdmin(logger, server.AdminOptions{
 		Config:       cfg,
 		Token:        token,
@@ -398,7 +401,7 @@ func newAdminWithStore(t *testing.T, logger *slog.Logger) (*gin.Engine, *tenants
 		MaxEntryBytes: defaultMaxEntryBytes,
 		KeyHeaders:    config.DefaultKeyHeaders,
 	})
-	return admin, dir, server.New(logger, dir.Auth(), trips, 10, server.NewMetrics())
+	return admin, dir, server.New(logger, dir, trips, 10, server.NewMetrics())
 }
 
 func adminJSON(t *testing.T, engine *gin.Engine, method, target, body string) *httptest.ResponseRecorder {
@@ -419,45 +422,40 @@ func adminJSON(t *testing.T, engine *gin.Engine, method, target, body string) *h
 	return w
 }
 
-func TestAdminTenantEndpointsRequireTheAdminToken(t *testing.T) {
-	engine, _, _ := newAdminWithStore(t, nil)
+func TestAdminWritePathsAreGone(t *testing.T) {
+	engine := newAdmin(t, nil, nil, nil, 0)
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodPost, "/admin/tenants"},
 		{http.MethodGet, "/admin/tenants"},
 		{http.MethodDelete, "/admin/tenants/beta"},
 		{http.MethodPost, "/admin/tenants/beta/rotate-key"},
 	} {
-		w := httptest.NewRecorder()
-		req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, strings.NewReader(`{"name":"beta"}`))
-		engine.ServeHTTP(w, req)
-		assert.Equal(t, http.StatusUnauthorized, w.Code, tc.method+" "+tc.path)
-		assert.JSONEq(t, `{"error":"missing or invalid admin token"}`, w.Body.String())
+		w := adminJSON(t, engine, tc.method, tc.path, `{"name":"beta"}`)
+		assert.Equal(t, http.StatusNotFound, w.Code, tc.method+" "+tc.path)
 	}
 }
 
-func TestAdminCreatesListsRotatesAndRevokesTenants(t *testing.T) {
+func TestAuditModeAuthenticatesStoreCallersAndRejectsEnvKeys(t *testing.T) {
 	logger, buf := bufferLogger()
 	admin, _, proxy := newAdminWithStore(t, logger)
+	raw := os.Getenv("PROXIE_TEST_TENANT_STORE_URL")
+	db, err := sql.Open("pgx", raw)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
-	created := adminJSON(t, admin, http.MethodPost, "/admin/tenants", `{"name":"beta"}`)
-	require.Equal(t, http.StatusCreated, created.Code, created.Body.String())
-	var createdBody map[string]any
-	require.NoError(t, json.Unmarshal(created.Body.Bytes(), &createdBody))
-	apiKey, _ := createdBody["api_key"].(string)
-	require.NotEmpty(t, apiKey)
-	assert.Equal(t, "beta", createdBody["name"])
-	assert.NotContains(t, buf.String(), apiKey)
-
-	listed := adminJSON(t, admin, http.MethodGet, "/admin/tenants", "")
-	require.Equal(t, http.StatusOK, listed.Code)
-	assert.Contains(t, listed.Body.String(), `"name":"beta"`)
-	assert.NotContains(t, listed.Body.String(), apiKey)
+	apiKey := "store-secret-key"
 	sum := sha256.Sum256([]byte(apiKey))
-	assert.NotContains(t, listed.Body.String(), hex.EncodeToString(sum[:]))
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO caller_apps (organisation_id, caller_app_id, key_hash, upstream_url, revoked)
+		VALUES ($1, $2, $3, $4, false)`, "org-1", "app-1", sum[:], "")
+	require.NoError(t, err)
 
-	legacy := adminGet(t, admin, "/tenants")
-	assert.Contains(t, legacy.Body.String(), `"name":"beta"`)
-	assert.NotContains(t, legacy.Body.String(), apiKey)
+	listed := adminGet(t, admin, "/tenants")
+	require.Equal(t, http.StatusOK, listed.Code)
+	assert.Contains(t, listed.Body.String(), `"name":"app-1"`)
+	assert.NotContains(t, listed.Body.String(), apiKey)
+	assert.NotContains(t, listed.Body.String(), hex.EncodeToString(sum[:]))
+	assert.NotContains(t, buf.String(), apiKey)
 
 	w := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
@@ -465,47 +463,17 @@ func TestAdminCreatesListsRotatesAndRevokesTenants(t *testing.T) {
 	proxy.ServeHTTP(w, req)
 	assert.NotEqual(t, http.StatusUnauthorized, w.Code)
 
-	rotated := adminJSON(t, admin, http.MethodPost, "/admin/tenants/beta/rotate-key", "")
-	require.Equal(t, http.StatusOK, rotated.Code, rotated.Body.String())
-	var rotatedBody map[string]any
-	require.NoError(t, json.Unmarshal(rotated.Body.Bytes(), &rotatedBody))
-	newKey, _ := rotatedBody["api_key"].(string)
-	require.NotEmpty(t, newKey)
-	assert.NotEqual(t, apiKey, newKey)
-	assert.NotContains(t, buf.String(), newKey)
+	envKey := httptest.NewRecorder()
+	envReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	envReq.Header.Set(auth.Header, "keysecret1")
+	proxy.ServeHTTP(envKey, envReq)
+	assert.Equal(t, http.StatusUnauthorized, envKey.Code)
 
+	_, err = db.ExecContext(t.Context(), `UPDATE caller_apps SET revoked = true WHERE caller_app_id = $1`, "app-1")
+	require.NoError(t, err)
 	w = httptest.NewRecorder()
 	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
 	req.Header.Set(auth.Header, apiKey)
 	proxy.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
-
-	w = httptest.NewRecorder()
-	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
-	req.Header.Set(auth.Header, newKey)
-	proxy.ServeHTTP(w, req)
-	assert.NotEqual(t, http.StatusUnauthorized, w.Code)
-
-	deleted := adminJSON(t, admin, http.MethodDelete, "/admin/tenants/beta", "")
-	assert.Equal(t, http.StatusNoContent, deleted.Code)
-
-	w = httptest.NewRecorder()
-	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
-	req.Header.Set(auth.Header, newKey)
-	proxy.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusUnauthorized, w.Code)
-
-	envKey := httptest.NewRecorder()
-	envReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
-	envReq.Header.Set(auth.Header, "keysecret1")
-	proxy.ServeHTTP(envKey, envReq)
-	assert.NotEqual(t, http.StatusUnauthorized, envKey.Code)
-}
-
-func TestAdminRejectsMutatingEnvironmentTenants(t *testing.T) {
-	admin, _, _ := newAdminWithStore(t, nil)
-	rotated := adminJSON(t, admin, http.MethodPost, "/admin/tenants/acme/rotate-key", "")
-	assert.Equal(t, http.StatusConflict, rotated.Code)
-	deleted := adminJSON(t, admin, http.MethodDelete, "/admin/tenants/acme", "")
-	assert.Equal(t, http.StatusConflict, deleted.Code)
 }

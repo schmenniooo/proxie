@@ -2,20 +2,25 @@ package server_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/proxy"
 	"github.com/schmenniooo/proxie/internal/server"
+	"github.com/schmenniooo/proxie/internal/tenants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -289,4 +294,127 @@ func TestIdentityFollowsRuntimeKeyChanges(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, serve("gamma-new").Code)
 	require.Equal(t, http.StatusOK, serve(testKey).Code)
 	assert.Equal(t, "acme", id.AgentID)
+}
+
+func TestRequireProxieKeyMapsStoreIdentity(t *testing.T) {
+	raw := os.Getenv("PROXIE_TEST_TENANT_STORE_URL")
+	if raw == "" {
+		t.Skip("PROXIE_TEST_TENANT_STORE_URL not set")
+	}
+	db, err := sql.Open("pgx", raw)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `SELECT pg_advisory_lock(8742301)`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(t.Context(), `SELECT pg_advisory_unlock(8742301)`)
+		_ = db.Close()
+	})
+	_, err = db.ExecContext(t.Context(), `
+		CREATE TABLE IF NOT EXISTS caller_apps (
+			organisation_id TEXT NOT NULL,
+			caller_app_id TEXT NOT NULL,
+			key_hash BYTEA NOT NULL UNIQUE,
+			upstream_url TEXT NOT NULL DEFAULT '',
+			revoked BOOLEAN NOT NULL DEFAULT false
+		)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `DELETE FROM caller_apps`)
+	require.NoError(t, err)
+
+	u, err := url.Parse("http://upstream.example")
+	require.NoError(t, err)
+	sum := sha256.Sum256([]byte("store-key"))
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO caller_apps (organisation_id, caller_app_id, key_hash, upstream_url, revoked)
+		VALUES ($1, $2, $3, $4, false)`, "org-7", "app-7", sum[:], u.String())
+	require.NoError(t, err)
+
+	store, err := tenants.OpenPostgres(t.Context(), raw)
+	require.NoError(t, err)
+	dir, err := tenants.NewDirectory(t.Context(), map[string]config.Tenant{
+		"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u},
+	}, store, u)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dir.Close() })
+
+	layer := cache.NewLayer(discard(), newMemCache(), proxy.New(proxy.Options{Timeout: defaultTimeout}), cache.LayerOptions{
+		TTL:           time.Hour,
+		MaxEntryBytes: defaultMaxEntryBytes,
+		KeyHeaders:    config.DefaultKeyHeaders,
+	})
+	r := server.New(discard(), dir, layer, defaultMaxRequestBytes, server.NewMetrics())
+	var id auth.Identity
+	r.GET("/echo", func(c *gin.Context) {
+		id, _ = server.IdentityFrom(c)
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/echo", nil)
+	req.Header.Set(auth.Header, "store-key")
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, auth.Identity{TenantID: "org-7", AgentID: "app-7"}, id)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/echo", nil)
+	req.Header.Set(auth.Header, testKey)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestRequireProxieKeyFailsClosedWhenStoreIsDown(t *testing.T) {
+	raw := os.Getenv("PROXIE_TEST_TENANT_STORE_URL")
+	if raw == "" {
+		t.Skip("PROXIE_TEST_TENANT_STORE_URL not set")
+	}
+	db, err := sql.Open("pgx", raw)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `SELECT pg_advisory_lock(8742301)`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(t.Context(), `SELECT pg_advisory_unlock(8742301)`)
+		_ = db.Close()
+	})
+	_, err = db.ExecContext(t.Context(), `
+		CREATE TABLE IF NOT EXISTS caller_apps (
+			organisation_id TEXT NOT NULL,
+			caller_app_id TEXT NOT NULL,
+			key_hash BYTEA NOT NULL UNIQUE,
+			upstream_url TEXT NOT NULL DEFAULT '',
+			revoked BOOLEAN NOT NULL DEFAULT false
+		)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `DELETE FROM caller_apps`)
+	require.NoError(t, err)
+	sum := sha256.Sum256([]byte("store-key"))
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO caller_apps (organisation_id, caller_app_id, key_hash, upstream_url, revoked)
+		VALUES ($1, $2, $3, $4, false)`, "org-7", "app-7", sum[:], "http://upstream.example")
+	require.NoError(t, err)
+
+	store, err := tenants.OpenPostgres(t.Context(), raw)
+	require.NoError(t, err)
+	dir, err := tenants.NewDirectory(t.Context(), nil, store, nil)
+	require.NoError(t, err)
+
+	layer := cache.NewLayer(discard(), newMemCache(), proxy.New(proxy.Options{Timeout: defaultTimeout}), cache.LayerOptions{
+		TTL:           time.Hour,
+		MaxEntryBytes: defaultMaxEntryBytes,
+		KeyHeaders:    config.DefaultKeyHeaders,
+	})
+	r := server.New(discard(), dir, layer, defaultMaxRequestBytes, server.NewMetrics())
+
+	ok := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	req.Header.Set(auth.Header, "store-key")
+	r.ServeHTTP(ok, req)
+	assert.NotEqual(t, http.StatusUnauthorized, ok.Code)
+
+	require.NoError(t, store.Close())
+	down := httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	req.Header.Set(auth.Header, "store-key")
+	r.ServeHTTP(down, req)
+	assert.Equal(t, http.StatusServiceUnavailable, down.Code)
+	assert.NotContains(t, down.Body.String(), "store-key")
 }

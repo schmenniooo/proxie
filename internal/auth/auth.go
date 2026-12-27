@@ -10,6 +10,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -39,11 +40,12 @@ func hashKey(key string) keyHash { return sha256.Sum256([]byte(key)) }
 // never the raw key.
 func HashKey(key string) [sha256.Size]byte { return hashKey(key) }
 
-// Identity is the generic metadata of an authenticated caller. Both IDs
-// come from the tenant that owns the API key: TenantID and AgentID are
-// that tenant's name. One key (or a rotation set of keys) is one agent.
-// Audit events copy these two fields so the backend can keep a separate
-// hash chain per tenant and agent. The request path does not affect them.
+// Identity is the generic metadata of an authenticated caller. For an
+// environment tenant, TenantID and AgentID are that tenant's name. For a
+// store caller, TenantID is the organisation id and AgentID is the caller
+// app id. Audit events copy these two fields so the backend can keep a
+// separate hash chain per tenant and agent. The request path does not
+// affect them.
 type Identity struct {
 	TenantID string
 	AgentID  string
@@ -174,7 +176,26 @@ func (a *Authenticator) Identity(key string) (Identity, bool) {
 	if !ok {
 		return Identity{}, false
 	}
-	return Identity{TenantID: tenant.Name, AgentID: tenant.Name}, true
+	return IdentityOf(tenant), true
+}
+
+// IdentityOf maps a resolved tenant to audit identity. Store callers carry
+// organisation and caller-app IDs. Environment tenants use Name for both.
+func IdentityOf(tenant config.Tenant) Identity {
+	if tenant.OrganisationID != "" || tenant.CallerAppID != "" {
+		return Identity{TenantID: tenant.OrganisationID, AgentID: tenant.CallerAppID}
+	}
+	return Identity{TenantID: tenant.Name, AgentID: tenant.Name}
+}
+
+// Resolve looks up key in the in-memory index. It matches Directory.Resolve
+// so the proxy can use either source. A missing key is not an error.
+func (a *Authenticator) Resolve(_ context.Context, key string) (config.Tenant, Identity, bool, error) {
+	tenant, ok := a.Lookup(key)
+	if !ok {
+		return config.Tenant{}, Identity{}, false, nil
+	}
+	return tenant, IdentityOf(tenant), true, nil
 }
 
 // PutHashed indexes tenant under hashes, replacing any previous hashes of

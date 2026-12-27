@@ -134,6 +134,14 @@ func TestNewRejectsSharedKeyWithoutRepeatingIt(t *testing.T) {
 	assert.NotContains(t, err.Error(), "beta-key")
 }
 
+func TestIdentityOfUsesOrganisationAndCallerApp(t *testing.T) {
+	id := auth.IdentityOf(config.Tenant{Name: "org-1", OrganisationID: "org-1", CallerAppID: "app-1"})
+	assert.Equal(t, auth.Identity{TenantID: "org-1", AgentID: "app-1"}, id)
+
+	env := auth.IdentityOf(config.Tenant{Name: "acme"})
+	assert.Equal(t, auth.Identity{TenantID: "acme", AgentID: "acme"}, env)
+}
+
 func TestNewRejectsEmptyKey(t *testing.T) {
 	_, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{""}}})
 
