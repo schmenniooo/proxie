@@ -6,12 +6,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
+	"github.com/schmenniooo/proxie/internal/proxy"
 	"github.com/schmenniooo/proxie/internal/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -162,4 +165,128 @@ func TestRequireProxieKeyResolvesTenantAndStripsHeader(t *testing.T) {
 	assert.Equal(t, "provider-key", seenHeader.Get("X-Api-Key"))
 	assert.Contains(t, buf.String(), `"tenant":"acme"`)
 	assert.NotContains(t, buf.String(), testKey)
+}
+
+func TestRequireProxieKeyMapsIdentity(t *testing.T) {
+	r := newServer(t, slog.New(slog.DiscardHandler))
+	var (
+		id    auth.Identity
+		found bool
+	)
+	r.GET("/echo", func(c *gin.Context) {
+		id, found = server.IdentityFrom(c)
+	})
+	w := httptest.NewRecorder()
+	req := newRequest(t, http.MethodGet, "/echo")
+	req.Header.Set("X-Tenant-Id", "forged-tenant")
+	req.Header.Set("X-Agent-Id", "forged-agent")
+
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	require.True(t, found)
+	assert.Equal(t, auth.Identity{TenantID: "acme", AgentID: "acme"}, id)
+	assert.Equal(t, map[string]string{"tenant_id": "acme", "agent_id": "acme"}, id.Meta())
+}
+
+func TestIdentityIndependentOfPath(t *testing.T) {
+	logger, buf := bufferLogger()
+	r := newServer(t, logger)
+	var (
+		id    auth.Identity
+		found bool
+	)
+	r.GET("/echo", func(c *gin.Context) {
+		id, found = server.IdentityFrom(c)
+	})
+
+	want := auth.Identity{TenantID: "acme", AgentID: "acme"}
+	for _, path := range []string{
+		"/echo",
+		"/v1/openai/v1/chat/completions",
+		"/v1/anthropic/v1/messages",
+		"/v1/gemini/v1/models",
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, newRequest(t, http.MethodGet, path))
+		assert.Equal(t, http.StatusOK, w.Code, path)
+	}
+
+	require.True(t, found)
+	assert.Equal(t, want, id)
+
+	for _, line := range bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n")) {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal(line, &entry))
+		assert.Equal(t, "acme", entry["tenant"], entry["path"])
+	}
+}
+
+func TestMissingOrForeignKeySetsNoIdentity(t *testing.T) {
+	r := newServer(t, slog.New(slog.DiscardHandler))
+	var found bool
+	r.GET("/echo", func(c *gin.Context) {
+		_, found = server.IdentityFrom(c)
+	})
+
+	for _, key := range []string{"", "other-agent-key"} {
+		found = false
+		w := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/echo", nil)
+		if key != "" {
+			req.Header.Set(auth.Header, key)
+		}
+		r.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusUnauthorized, w.Code, key)
+		assert.False(t, found, key)
+	}
+}
+
+func TestIdentityFollowsRuntimeKeyChanges(t *testing.T) {
+	u, err := url.Parse("http://upstream.example")
+	require.NoError(t, err)
+	tenants := map[string]config.Tenant{
+		"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u},
+	}
+	a, err := auth.New(tenants)
+	require.NoError(t, err)
+	layer := cache.NewLayer(discard(), newMemCache(), proxy.New(proxy.Options{Timeout: defaultTimeout}), cache.LayerOptions{
+		TTL:           time.Hour,
+		MaxEntryBytes: defaultMaxEntryBytes,
+		KeyHeaders:    config.DefaultKeyHeaders,
+	})
+	r := server.New(discard(), a, layer, defaultMaxRequestBytes, server.NewMetrics())
+	var id auth.Identity
+	r.GET("/echo", func(c *gin.Context) {
+		id, _ = server.IdentityFrom(c)
+	})
+
+	serve := func(key string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/echo", nil)
+		req.Header.Set(auth.Header, key)
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	require.Equal(t, http.StatusOK, serve(testKey).Code)
+	assert.Equal(t, "acme", id.AgentID)
+
+	tenants["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"gamma-key"}, UpstreamURL: u}
+	require.NoError(t, a.Replace(tenants))
+	require.Equal(t, http.StatusOK, serve("gamma-key").Code)
+	assert.Equal(t, auth.Identity{TenantID: "gamma", AgentID: "gamma"}, id)
+
+	tenants["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"gamma-new"}, UpstreamURL: u}
+	require.NoError(t, a.Replace(tenants))
+	assert.Equal(t, http.StatusUnauthorized, serve("gamma-key").Code)
+	require.Equal(t, http.StatusOK, serve("gamma-new").Code)
+	assert.Equal(t, "gamma", id.AgentID)
+
+	delete(tenants, "gamma")
+	require.NoError(t, a.Replace(tenants))
+	assert.Equal(t, http.StatusUnauthorized, serve("gamma-new").Code)
+	require.Equal(t, http.StatusOK, serve(testKey).Code)
+	assert.Equal(t, "acme", id.AgentID)
 }
