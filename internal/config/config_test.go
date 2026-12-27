@@ -80,7 +80,7 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, ":8080", cfg.Addr)
 	assert.Equal(t, ":9090", cfg.AdminAddr)
 	assert.Equal(t, "admin-token", cfg.AdminAPIToken)
-	assert.Empty(t, cfg.TenantStore)
+	assert.Nil(t, cfg.TenantStoreURL.URL)
 	assert.False(t, cfg.AuditEnabled)
 	assert.Nil(t, cfg.AuditBackendURL.URL)
 	assert.Empty(t, cfg.AuditIngestKey)
@@ -111,7 +111,7 @@ func TestLoadOverrides(t *testing.T) {
 		"PROXIE_MAX_ENTRY_BYTES":           "4096",
 		"PROXIE_ADDR":                      "127.0.0.1:8081",
 		"PROXIE_ADMIN_ADDR":                ":9091",
-		"PROXIE_TENANT_STORE":              "/var/lib/proxie/tenants.db",
+		"PROXIE_TENANT_STORE_URL":          "postgres://proxie:storesecret@db:5432/proxie",
 		"PROXIE_UPSTREAM_TIMEOUT":          "1m",
 		"PROXIE_STREAM_FIRST_BYTE_TIMEOUT": "10s",
 		"PROXIE_STREAM_IDLE_TIMEOUT":       "5s",
@@ -140,7 +140,7 @@ func TestLoadOverrides(t *testing.T) {
 	assert.Equal(t, int64(4096), cfg.MaxEntryBytes)
 	assert.Equal(t, "127.0.0.1:8081", cfg.Addr)
 	assert.Equal(t, ":9091", cfg.AdminAddr)
-	assert.Equal(t, "/var/lib/proxie/tenants.db", cfg.TenantStore)
+	assert.Equal(t, "postgres://proxie:storesecret@db:5432/proxie", cfg.TenantStoreURL.String())
 	assert.Equal(t, time.Minute, cfg.UpstreamTimeout)
 	assert.Equal(t, 10*time.Second, cfg.StreamFirstByteTimeout)
 	assert.Equal(t, 5*time.Second, cfg.StreamIdleTimeout)

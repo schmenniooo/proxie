@@ -56,9 +56,9 @@ type Config struct {
 	Addr      string `name:"addr" env:"PROXIE_ADDR" default:":8080" placeholder:"HOST:PORT" help:"Proxy listen address."`
 	AdminAddr string `name:"admin-addr" env:"PROXIE_ADMIN_ADDR" default:":9090" placeholder:"HOST:PORT" help:"Admin listen address (/healthz, /readyz, /metrics, /config, /tenants, /admin/tenants). Requires PROXIE_ADMIN_API_TOKEN; do not expose it publicly."`
 
-	// TenantStore is the SQLite file for tenants created through the admin
-	// API. Empty disables runtime tenant management writes.
-	TenantStore string `name:"tenant-store" env:"PROXIE_TENANT_STORE" placeholder:"PATH" help:"SQLite file for tenants created at runtime. Empty keeps environment tenants only."`
+	// TenantStoreURL is the dedicated Postgres database for tenants created
+	// through the admin API. Empty disables runtime tenant management writes.
+	TenantStoreURL URL `name:"tenant-store-url" env:"PROXIE_TENANT_STORE_URL" placeholder:"URL" help:"Postgres URL for tenants created at runtime. Empty keeps environment tenants only."`
 
 	// AdminAPIToken is the credential for the admin listener
 	// (PROXIE_ADMIN_API_TOKEN). It is not a tenant key: it authorizes every
@@ -171,7 +171,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Int64("max_entry_bytes", c.MaxEntryBytes),
 		slog.String("addr", c.Addr),
 		slog.String("admin_addr", c.AdminAddr),
-		slog.String("tenant_store", c.TenantStore),
+		slog.String("tenant_store_url", redactURL(c.TenantStoreURL.URL)),
 		slog.Bool("admin_api_token_set", c.AdminAPIToken != ""),
 		slog.Bool("audit_enabled", c.AuditEnabled),
 		slog.String("audit_backend_url", redactURL(c.AuditBackendURL.URL)),
@@ -269,7 +269,9 @@ func (c *Config) Complete(environ []string) error {
 	}
 	v.addr("Addr", c.Addr)
 	v.addr("AdminAddr", c.AdminAddr)
-	c.TenantStore = strings.TrimSpace(c.TenantStore)
+	if c.TenantStoreURL.URL != nil || c.TenantStoreURL.invalid {
+		v.checkURL(label("TenantStoreURL"), c.TenantStoreURL, "postgres", "postgresql")
+	}
 
 	c.Log.Format = strings.ToLower(strings.TrimSpace(c.Log.Format))
 	if c.Log.Format != "json" && c.Log.Format != "text" {

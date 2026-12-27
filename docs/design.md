@@ -23,7 +23,8 @@ caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstre
   one custom upstream base URL set by env var.
 - Standalone microservice. It is not a Gin middleware library.
 - Redis is the cache store, and only when the cache is enabled. Dynamically
-  managed tenants live in a SQLite file (`PROXIE_TENANT_STORE`).
+  managed tenants live in a dedicated Postgres database
+  (`PROXIE_TENANT_STORE_URL`).
 
 ## Request flow
 
@@ -144,7 +145,7 @@ caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstre
   token is never compared and never logged.
 - Environment keys are read from `PROXIE_API_KEY_<TENANT>`. There is no
   flag and no global key: every caller authenticates as a tenant.
-- When `PROXIE_TENANT_STORE` is set, the admin API can create, list,
+- When `PROXIE_TENANT_STORE_URL` is set, the admin API can create, list,
   rotate and revoke additional tenants at runtime. Those tenants survive
   a restart. The store keeps only the SHA-256 of each key. The plaintext
   key is returned once, on create and on rotate, and is never logged.
@@ -327,7 +328,7 @@ show up in the process list.
 | `PROXIE_ADDR` | Proxy listen address | `:8080` |
 | `PROXIE_ADMIN_API_TOKEN` | Admin listener token, sent as `X-Proxie-Admin-Token`. Not a tenant key: it authorizes every admin endpoint. Env only | required |
 | `PROXIE_ADMIN_ADDR` | Admin listen address. Do not expose it publicly | `:9090` |
-| `PROXIE_TENANT_STORE` | SQLite file for tenants created through the admin API. Empty disables those writes | empty |
+| `PROXIE_TENANT_STORE_URL` | Postgres URL of the dedicated tenant database (`postgres`/`postgresql`). Empty disables admin tenant writes | empty |
 | `PROXIE_UPSTREAM_TIMEOUT` | Upstream, non-streaming, total | `120s` |
 | `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` | Upstream, streaming, time to first piece | `30s` |
 | `PROXIE_STREAM_IDLE_TIMEOUT` | Upstream, streaming, max silence between pieces | `30s` |
@@ -380,7 +381,7 @@ once. One listener dying stops the other as well.
   itself, for VMs where an agent (for example the CloudWatch agent) tails it.
   Rotation renames the file, which tailing agents handle reliably.
 - The admin listener (`PROXIE_ADMIN_ADDR`, default `:9090`) is a second
-  port, never the proxy port. Tenant writes require `PROXIE_TENANT_STORE`.
+  port, never the proxy port. Tenant writes require `PROXIE_TENANT_STORE_URL`.
   Every request, including an unknown path, needs `X-Proxie-Admin-Token`
   (`PROXIE_ADMIN_API_TOKEN`). A tenant key does not work there, and the
   admin token does not work on the proxy port. The header is removed
@@ -405,7 +406,7 @@ once. One listener dying stops the other as well.
 | `DELETE /admin/tenants/:id` | Revoke a stored tenant and its key. `204`. |
 
 Writes against an environment tenant get `409`. Writes without
-`PROXIE_TENANT_STORE` get `503`. Other admin write endpoints (cache purge,
+`PROXIE_TENANT_STORE_URL` get `503`. Other admin write endpoints (cache purge,
 config reload, log level) are out of scope. They would need an audit log.
 
 ## Package layout
@@ -424,7 +425,7 @@ internal/cache/    Cache interface and Redis implementation, hit/miss flow, coal
 internal/proxy/    reverse proxy to the tenant's upstream
 internal/auth/     proxie key check, admin token check, tenant lookup and
                    identity mapping (`tenant_id`, `agent_id`)
-internal/tenants/  SQLite tenant store and the live directory of env plus stored tenants
+internal/tenants/  Postgres tenant store and the live directory of env plus stored tenants
 ```
 
 Handlers are the starting point of business logic. `server.go` only builds the

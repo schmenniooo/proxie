@@ -82,11 +82,12 @@ func Run(ctx context.Context, cfg config.Config, loadErr error) []Result {
 }
 
 func checkTenantStore(ctx context.Context, cfg config.Config) ([]config.Tenant, *Result) {
-	if cfg.TenantStore == "" {
+	if cfg.TenantStoreURL.URL == nil {
 		return nil, nil
 	}
-	r := Result{Check: "tenant store", Status: Pass, Detail: cfg.TenantStore}
-	store, err := tenants.OpenSQLite(cfg.TenantStore)
+	safe := config.RedactURL(cfg.TenantStoreURL.URL)
+	r := Result{Check: "tenant store", Status: Pass, Detail: safe}
+	store, err := tenants.OpenPostgres(ctx, cfg.TenantStoreURL.String())
 	if err != nil {
 		r.Status, r.Detail = Fail, "cannot open tenant store"
 		return nil, &r
@@ -110,7 +111,7 @@ func checkTenantStore(ctx context.Context, cfg config.Config) ([]config.Tenant, 
 		}
 		out = append(out, config.Tenant{Name: rec.Name, UpstreamURL: u})
 	}
-	r.Detail = fmt.Sprintf("%s (%d stored tenant(s))", cfg.TenantStore, len(out))
+	r.Detail = fmt.Sprintf("%s (%d stored tenant(s))", safe, len(out))
 	return out, &r
 }
 

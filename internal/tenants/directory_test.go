@@ -3,7 +3,6 @@ package tenants_test
 import (
 	"crypto/sha256"
 	"net/url"
-	"path/filepath"
 	"testing"
 
 	"github.com/schmenniooo/proxie/internal/config"
@@ -22,8 +21,7 @@ func envTenants(t *testing.T) map[string]config.Tenant {
 }
 
 func TestDirectoryCreateRotateDeleteAndLookup(t *testing.T) {
-	store, err := tenants.OpenSQLite(filepath.Join(t.TempDir(), "tenants.db"))
-	require.NoError(t, err)
+	store := openStore(t)
 	dir, err := tenants.NewDirectory(t.Context(), envTenants(t), store, mustURL(t, "https://api.example.com"), "admin-secret")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dir.Close() })
@@ -64,9 +62,7 @@ func TestDirectoryCreateRotateDeleteAndLookup(t *testing.T) {
 }
 
 func TestDirectorySurvivesReopenWithoutPlaintext(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "tenants.db")
-	store, err := tenants.OpenSQLite(path)
-	require.NoError(t, err)
+	store := openStore(t)
 	dir, err := tenants.NewDirectory(t.Context(), envTenants(t), store, mustURL(t, "https://api.example.com"), "admin-secret")
 	require.NoError(t, err)
 
@@ -74,7 +70,7 @@ func TestDirectorySurvivesReopenWithoutPlaintext(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, dir.Close())
 
-	reopenedStore, err := tenants.OpenSQLite(path)
+	reopenedStore, err := tenants.OpenPostgres(t.Context(), testStoreURL(t))
 	require.NoError(t, err)
 	reopened, err := tenants.NewDirectory(t.Context(), envTenants(t), reopenedStore, mustURL(t, "https://api.example.com"), "admin-secret")
 	require.NoError(t, err)
@@ -94,8 +90,7 @@ func TestDirectorySurvivesReopenWithoutPlaintext(t *testing.T) {
 }
 
 func TestDirectoryCreateAllowsMissingUpstream(t *testing.T) {
-	store, err := tenants.OpenSQLite(filepath.Join(t.TempDir(), "tenants.db"))
-	require.NoError(t, err)
+	store := openStore(t)
 	dir, err := tenants.NewDirectory(t.Context(), envTenants(t), store, nil, "admin-secret")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dir.Close() })
@@ -110,8 +105,7 @@ func TestDirectoryCreateAllowsMissingUpstream(t *testing.T) {
 }
 
 func TestDirectoryRejectsEnvConflictsAndEnvMutation(t *testing.T) {
-	store, err := tenants.OpenSQLite(filepath.Join(t.TempDir(), "tenants.db"))
-	require.NoError(t, err)
+	store := openStore(t)
 	dir, err := tenants.NewDirectory(t.Context(), envTenants(t), store, mustURL(t, "https://api.example.com"), "admin-secret")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dir.Close() })
@@ -126,17 +120,16 @@ func TestDirectoryRejectsEnvConflictsAndEnvMutation(t *testing.T) {
 }
 
 func TestDirectoryRejectsStoredTenantThatCollidesWithEnv(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "tenants.db")
-	store, err := tenants.OpenSQLite(path)
-	require.NoError(t, err)
+	store := openStore(t)
 	sum := sha256.Sum256([]byte("other-key"))
 	require.NoError(t, store.Create(t.Context(), tenants.Record{
 		Name: "acme", KeyHash: sum[:], UpstreamURL: "https://api.example.com",
 	}))
 	require.NoError(t, store.Close())
 
-	store, err = tenants.OpenSQLite(path)
+	store, err := tenants.OpenPostgres(t.Context(), testStoreURL(t))
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
 	_, err = tenants.NewDirectory(t.Context(), envTenants(t), store, mustURL(t, "https://api.example.com"), "admin-secret")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "acme")

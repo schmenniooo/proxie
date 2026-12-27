@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,12 +12,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
@@ -333,6 +335,27 @@ func TestAdminConfigAndTenantsHideSecrets(t *testing.T) {
 	}
 }
 
+func lockAdminTenantStore(t *testing.T, raw string) {
+	t.Helper()
+	db, err := sql.Open("pgx", raw)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `SELECT pg_advisory_lock(8742301)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `
+		CREATE TABLE IF NOT EXISTS tenants (
+			name TEXT PRIMARY KEY,
+			key_hash BYTEA NOT NULL,
+			upstream_url TEXT NOT NULL
+		)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `DELETE FROM tenants`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(t.Context(), `SELECT pg_advisory_unlock(8742301)`)
+		_ = db.Close()
+	})
+}
+
 func newAdminWithStore(t *testing.T, logger *slog.Logger) (*gin.Engine, *tenants.Directory, *gin.Engine) {
 	t.Helper()
 	if logger == nil {
@@ -350,7 +373,12 @@ func newAdminWithStore(t *testing.T, logger *slog.Logger) (*gin.Engine, *tenants
 		tenant.UpstreamURL = u
 		cfg.Tenants[name] = tenant
 	}
-	store, err := tenants.OpenSQLite(filepath.Join(t.TempDir(), "tenants.db"))
+	raw := os.Getenv("PROXIE_TEST_TENANT_STORE_URL")
+	if raw == "" {
+		t.Skip("PROXIE_TEST_TENANT_STORE_URL not set")
+	}
+	lockAdminTenantStore(t, raw)
+	store, err := tenants.OpenPostgres(t.Context(), raw)
 	require.NoError(t, err)
 	dir, err := tenants.NewDirectory(t.Context(), cfg.Tenants, store, u, cfg.AdminAPIToken)
 	require.NoError(t, err)

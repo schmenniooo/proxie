@@ -28,13 +28,13 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 
 	var store tenants.Store
-	if cfg.TenantStore != "" {
-		sqlite, err := tenants.OpenSQLite(cfg.TenantStore)
+	if cfg.TenantStoreURL.URL != nil {
+		pg, err := tenants.OpenPostgres(ctx, cfg.TenantStoreURL.String())
 		if err != nil {
 			return fmt.Errorf("invalid configuration:\n%w", err)
 		}
-		defer func() { _ = sqlite.Close() }()
-		store = sqlite
+		defer func() { _ = pg.Close() }()
+		store = pg
 	}
 	directory, err := tenants.NewDirectory(ctx, cfg.Tenants, store, cfg.UpstreamURL.URL, cfg.AdminAPIToken)
 	if err != nil {

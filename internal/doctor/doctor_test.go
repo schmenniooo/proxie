@@ -3,6 +3,7 @@ package doctor_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/doctor"
 	"github.com/schmenniooo/proxie/internal/tenants"
@@ -207,15 +210,28 @@ func TestWriteJSON(t *testing.T) {
 }
 
 func TestRunChecksTheTenantStore(t *testing.T) {
-	t.Parallel()
+	raw := os.Getenv("PROXIE_TEST_TENANT_STORE_URL")
+	if raw == "" {
+		t.Skip("PROXIE_TEST_TENANT_STORE_URL not set")
+	}
 
 	mr := miniredis.RunT(t)
 	upstream := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(upstream.Close)
 	cfg := newConfig(t, mr.Addr(), upstream.URL)
-	cfg.TenantStore = filepath.Join(t.TempDir(), "tenants.db")
+	cfg.TenantStoreURL = config.URL{URL: mustURL(t, raw)}
 
-	store, err := tenants.OpenSQLite(cfg.TenantStore)
+	db, err := sql.Open("pgx", raw)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `SELECT pg_advisory_lock(8742301)`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(t.Context(), `SELECT pg_advisory_unlock(8742301)`)
+		_ = db.Close()
+	})
+	store, err := tenants.OpenPostgres(t.Context(), raw)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `DELETE FROM tenants`)
 	require.NoError(t, err)
 	sum := sha256.Sum256([]byte("stored-secret"))
 	require.NoError(t, store.Create(t.Context(), tenants.Record{

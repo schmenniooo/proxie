@@ -37,7 +37,7 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
   base URL. The same tenant can call any endpoint of its provider.
 - **Multi-tenant auth.** Callers send `X-Proxie-Key`. Each tenant has its
   own keys and optional upstream URL. Environment keys stay in
-  `PROXIE_API_KEY_<TENANT>`. With `PROXIE_TENANT_STORE` set, the admin API
+  `PROXIE_API_KEY_<TENANT>`. With `PROXIE_TENANT_STORE_URL` set, the admin API
   can create more tenants at runtime; only key hashes are stored, and the
   plaintext key is returned once. Keys are compared as hashes and never
   logged. proxie never holds provider keys: `Authorization` and `x-api-key`
@@ -182,8 +182,8 @@ tenant key: it authorizes every admin endpoint. Do not publish the port.
 `task run` does not map it. Probe `/healthz` and `/readyz`, and scrape
 `/metrics`, from a private network.
 
-Set `PROXIE_TENANT_STORE` to a writable SQLite path to manage tenants at
-runtime: `POST /admin/tenants`, `GET /admin/tenants`,
+Set `PROXIE_TENANT_STORE_URL` to a dedicated Postgres database to manage
+tenants at runtime: `POST /admin/tenants`, `GET /admin/tenants`,
 `POST /admin/tenants/:id/rotate-key`, `DELETE /admin/tenants/:id`. Create
 and rotate return the plaintext key once. Environment tenants stay in
 place and cannot be changed through this API.

@@ -7,9 +7,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 
-	_ "modernc.org/sqlite"
+	"github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // HashSize is the length of a stored key hash (SHA-256).
@@ -34,7 +34,7 @@ type Record struct {
 	UpstreamURL string
 }
 
-// Store is the persistent tenant backend. SQLite is the implementation
+// Store is the persistent tenant backend. Postgres is the implementation
 // used by serve.
 type Store interface {
 	List(ctx context.Context) ([]Record, error)
@@ -45,32 +45,36 @@ type Store interface {
 	Close() error
 }
 
-// SQLite is a Store backed by a SQLite file.
-type SQLite struct {
+// Postgres is a Store backed by a dedicated Postgres database.
+type Postgres struct {
 	db *sql.DB
 }
 
-// OpenSQLite opens or creates the database at path and ensures the schema.
-func OpenSQLite(path string) (*SQLite, error) {
-	db, err := sql.Open("sqlite", path)
+// OpenPostgres connects to dsn and ensures the schema. Errors never repeat
+// the DSN, which may hold a password.
+func OpenPostgres(ctx context.Context, dsn string) (*Postgres, error) {
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open tenant store: %w", err)
+		return nil, errors.New("open tenant store")
 	}
-	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(context.Background(), `
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, errors.New("tenant store unreachable")
+	}
+	if _, err := db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS tenants (
 			name TEXT PRIMARY KEY,
-			key_hash BLOB NOT NULL,
+			key_hash BYTEA NOT NULL,
 			upstream_url TEXT NOT NULL
 		)`); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("init tenant store: %w", err)
+		return nil, errors.New("init tenant store")
 	}
-	return &SQLite{db: db}, nil
+	return &Postgres{db: db}, nil
 }
 
 // List returns every stored tenant, unsorted.
-func (s *SQLite) List(ctx context.Context) ([]Record, error) {
+func (s *Postgres) List(ctx context.Context) ([]Record, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT name, key_hash, upstream_url FROM tenants`)
 	if err != nil {
 		return nil, err
@@ -89,9 +93,9 @@ func (s *SQLite) List(ctx context.Context) ([]Record, error) {
 }
 
 // Get returns one stored tenant.
-func (s *SQLite) Get(ctx context.Context, name string) (Record, error) {
+func (s *Postgres) Get(ctx context.Context, name string) (Record, error) {
 	var rec Record
-	err := s.db.QueryRowContext(ctx, `SELECT name, key_hash, upstream_url FROM tenants WHERE name = ?`, name).
+	err := s.db.QueryRowContext(ctx, `SELECT name, key_hash, upstream_url FROM tenants WHERE name = $1`, name).
 		Scan(&rec.Name, &rec.KeyHash, &rec.UpstreamURL)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Record{}, ErrNotFound
@@ -100,11 +104,11 @@ func (s *SQLite) Get(ctx context.Context, name string) (Record, error) {
 }
 
 // Create inserts rec. The name must be unused.
-func (s *SQLite) Create(ctx context.Context, rec Record) error {
+func (s *Postgres) Create(ctx context.Context, rec Record) error {
 	if err := checkHash(rec.KeyHash); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO tenants (name, key_hash, upstream_url) VALUES (?, ?, ?)`,
+	_, err := s.db.ExecContext(ctx, `INSERT INTO tenants (name, key_hash, upstream_url) VALUES ($1, $2, $3)`,
 		rec.Name, rec.KeyHash, rec.UpstreamURL)
 	if err != nil {
 		if isUnique(err) {
@@ -116,11 +120,11 @@ func (s *SQLite) Create(ctx context.Context, rec Record) error {
 }
 
 // UpdateKey replaces the stored hash of name.
-func (s *SQLite) UpdateKey(ctx context.Context, name string, hash []byte) error {
+func (s *Postgres) UpdateKey(ctx context.Context, name string, hash []byte) error {
 	if err := checkHash(hash); err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE tenants SET key_hash = ? WHERE name = ?`, hash, name)
+	res, err := s.db.ExecContext(ctx, `UPDATE tenants SET key_hash = $1 WHERE name = $2`, hash, name)
 	if err != nil {
 		return err
 	}
@@ -135,8 +139,8 @@ func (s *SQLite) UpdateKey(ctx context.Context, name string, hash []byte) error 
 }
 
 // Delete removes name from the store.
-func (s *SQLite) Delete(ctx context.Context, name string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM tenants WHERE name = ?`, name)
+func (s *Postgres) Delete(ctx context.Context, name string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM tenants WHERE name = $1`, name)
 	if err != nil {
 		return err
 	}
@@ -151,7 +155,7 @@ func (s *SQLite) Delete(ctx context.Context, name string) error {
 }
 
 // Close closes the database.
-func (s *SQLite) Close() error {
+func (s *Postgres) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
@@ -166,5 +170,6 @@ func checkHash(hash []byte) error {
 }
 
 func isUnique(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
