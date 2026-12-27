@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -13,6 +14,22 @@ import (
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/proxy"
 )
+
+// defaultBuiltInUpstreams are the hosts used for a provider prefix when the
+// tenant has no upstream URL of its own.
+var defaultBuiltInUpstreams = map[string]*url.URL{
+	"/v1/openai":    parseBuiltIn("https://api.openai.com"),
+	"/v1/anthropic": parseBuiltIn("https://api.anthropic.com"),
+	"/v1/gemini":    parseBuiltIn("https://generativelanguage.googleapis.com"),
+}
+
+func parseBuiltIn(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil {
+		panic("server: invalid built-in upstream " + raw)
+	}
+	return u
+}
 
 // Handlers are the starting point of business logic.
 
@@ -59,7 +76,10 @@ func (p *PassThrough) RoundTrip(ctx context.Context, tenant config.Tenant, r *ht
 // proxyHandler serves the request from the cache or the tenant's upstream
 // and copies the response back. Upstream failures become 502, upstream
 // timeouts 504. Errors are logged without the URL, headers or body.
-func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64, m *Metrics) gin.HandlerFunc {
+func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64, m *Metrics, builtIns map[string]*url.URL) gin.HandlerFunc {
+	if builtIns == nil {
+		builtIns = defaultBuiltInUpstreams
+	}
 	return func(c *gin.Context) {
 		start := time.Now()
 		var (
@@ -87,7 +107,10 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 			return
 		}
 
-		res, err := trips.RoundTrip(ctx, tenant, withoutPrefix(c.Request), body.Bytes, body.Oversize)
+		prefix := matchedPrefix(c.Request.URL.Path)
+		routed := tenant
+		routed.UpstreamURL = resolveUpstream(tenant, prefix, builtIns)
+		res, err := trips.RoundTrip(ctx, routed, withoutPrefix(c.Request, prefix), body.Bytes, body.Oversize)
 		status = res.Status
 		if res.Status != "" {
 			c.Header(cache.Header, res.Status)
@@ -130,19 +153,41 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 	}
 }
 
+// matchedPrefix returns the proxy prefix of path, or "" when path is not
+// under a proxy route.
+func matchedPrefix(path string) string {
+	for _, prefix := range proxyPrefixes {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return prefix
+		}
+	}
+	return ""
+}
+
+// resolveUpstream returns the tenant's configured upstream when it has one.
+// That override wins over the built-in host of a provider prefix. Without a
+// tenant upstream, a provider prefix uses builtIns; /v1/upstream then has
+// nowhere to go.
+func resolveUpstream(tenant config.Tenant, prefix string, builtIns map[string]*url.URL) *url.URL {
+	if tenant.UpstreamURL != nil {
+		return tenant.UpstreamURL
+	}
+	return builtIns[prefix]
+}
+
 // withoutPrefix returns a shallow copy of r whose path no longer starts
-// with upstreamPrefix. The caller's encoding (RawPath) is kept. r itself is
+// with prefix. The caller's encoding (RawPath) is kept. r itself is
 // left alone, so the access log still shows the path the caller sent.
-func withoutPrefix(r *http.Request) *http.Request {
+func withoutPrefix(r *http.Request, prefix string) *http.Request {
 	u := *r.URL
-	u.Path = strings.TrimPrefix(u.Path, upstreamPrefix)
-	u.RawPath = strings.TrimPrefix(u.RawPath, upstreamPrefix)
+	u.Path = strings.TrimPrefix(u.Path, prefix)
+	u.RawPath = strings.TrimPrefix(u.RawPath, prefix)
 	out := r.WithContext(r.Context())
 	out.URL = &u
 	return out
 }
 
-// notFoundHandler answers paths outside upstreamPrefix. Gin's built-in 404
+// notFoundHandler answers paths outside the proxy prefixes. Gin's built-in 404
 // is written after the middleware chain, so the access log would miss its
 // bytes.
 func notFoundHandler(c *gin.Context) {

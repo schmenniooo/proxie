@@ -440,6 +440,13 @@ func TestLoadDefaultUpstreamOptionalWhenEveryTenantHasOne(t *testing.T) {
 	assert.Equal(t, "https://api.anthropic.com", cfg.Tenants["acme"].UpstreamURL.String())
 }
 
+func TestLoadAllowsTenantWithoutUpstream(t *testing.T) {
+	cfg, err := load(t, nil, []string{"PROXIE_UPSTREAM_URL"})
+	require.NoError(t, err)
+
+	assert.Nil(t, cfg.Tenants["acme"].UpstreamURL)
+}
+
 func TestLoadRejectsInvalidTenants(t *testing.T) {
 	tests := map[string]struct {
 		vars  map[string]string
@@ -473,10 +480,6 @@ func TestLoadRejectsInvalidTenants(t *testing.T) {
 		"upstream for unknown tenant": {
 			vars: map[string]string{"PROXIE_UPSTREAM_URL_ACEM": "https://api.example.com"},
 			want: `PROXIE_UPSTREAM_URL_ACEM: no PROXIE_API_KEY_<TENANT> variable for tenant "acem"`,
-		},
-		"tenant without upstream": {
-			unset: []string{"PROXIE_UPSTREAM_URL"},
-			want:  `PROXIE_UPSTREAM_URL_ACME: required for tenant "acme" because --upstream-url ($PROXIE_UPSTREAM_URL) is not set`,
 		},
 		"same upstream tenant in different case": {
 			vars: map[string]string{

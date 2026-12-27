@@ -93,6 +93,22 @@ func TestDirectorySurvivesReopenWithoutPlaintext(t *testing.T) {
 	assert.NotContains(t, recs[0].Name+recs[0].UpstreamURL, created.APIKey)
 }
 
+func TestDirectoryCreateAllowsMissingUpstream(t *testing.T) {
+	store, err := tenants.OpenSQLite(filepath.Join(t.TempDir(), "tenants.db"))
+	require.NoError(t, err)
+	dir, err := tenants.NewDirectory(t.Context(), envTenants(t), store, nil, "admin-secret")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dir.Close() })
+
+	created, err := dir.Create(t.Context(), "beta", "")
+	require.NoError(t, err)
+	assert.Empty(t, created.UpstreamURL)
+
+	tenant, ok := dir.Auth().Lookup(created.APIKey)
+	require.True(t, ok)
+	assert.Nil(t, tenant.UpstreamURL)
+}
+
 func TestDirectoryRejectsEnvConflictsAndEnvMutation(t *testing.T) {
 	store, err := tenants.OpenSQLite(filepath.Join(t.TempDir(), "tenants.db"))
 	require.NoError(t, err)

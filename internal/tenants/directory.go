@@ -82,7 +82,7 @@ func (d *Directory) adopt(rec Record) error {
 	if hash == d.adminHash {
 		return fmt.Errorf("stored tenant %q uses the admin token as its key", rec.Name)
 	}
-	u, err := parseUpstream(rec.UpstreamURL)
+	u, err := parseOptionalUpstream(rec.UpstreamURL)
 	if err != nil {
 		return fmt.Errorf("stored tenant %q has an invalid upstream URL", rec.Name)
 	}
@@ -112,7 +112,7 @@ func (d *Directory) List() []Info {
 	}
 	for _, name := range slices.Sorted(maps.Keys(d.stored)) {
 		rec := d.stored[name]
-		u, _ := parseUpstream(rec.UpstreamURL)
+		u, _ := parseOptionalUpstream(rec.UpstreamURL)
 		out = append(out, Info{
 			Name:        name,
 			Keys:        1,
@@ -149,7 +149,11 @@ func (d *Directory) Create(ctx context.Context, name, upstream string) (Info, er
 	if err != nil {
 		return Info{}, err
 	}
-	rec := Record{Name: name, KeyHash: hash[:], UpstreamURL: u.String()}
+	upstreamURL := ""
+	if u != nil {
+		upstreamURL = u.String()
+	}
+	rec := Record{Name: name, KeyHash: hash[:], UpstreamURL: upstreamURL}
 	if err := d.store.Create(ctx, rec); err != nil {
 		return Info{}, err
 	}
@@ -183,7 +187,7 @@ func (d *Directory) Rotate(ctx context.Context, name string) (Info, error) {
 	if err := d.store.UpdateKey(ctx, name, hash[:]); err != nil {
 		return Info{}, err
 	}
-	u, err := parseUpstream(rec.UpstreamURL)
+	u, err := parseOptionalUpstream(rec.UpstreamURL)
 	if err != nil {
 		return Info{}, err
 	}
@@ -228,9 +232,6 @@ func (d *Directory) Close() error {
 func (d *Directory) resolveUpstream(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		if d.defaultUpstream == nil {
-			return nil, fmt.Errorf("upstream_url is required")
-		}
 		return d.defaultUpstream, nil
 	}
 	return parseUpstream(raw)
@@ -261,6 +262,13 @@ func normalizeName(name string) (string, error) {
 		return "", fmt.Errorf("tenant name may only contain letters, digits, - and _")
 	}
 	return strings.ToLower(name), nil
+}
+
+func parseOptionalUpstream(raw string) (*url.URL, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	return parseUpstream(raw)
 }
 
 func parseUpstream(raw string) (*url.URL, error) {

@@ -41,7 +41,7 @@ var tenantName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // Tenants are not flags: their env var names carry the tenant name, and keys
 // on a command line would be visible in the process list.
 type Config struct {
-	UpstreamURL   URL    `name:"upstream-url" env:"PROXIE_UPSTREAM_URL" placeholder:"URL" help:"Default upstream base URL (for example https://api.anthropic.com) for tenants without their own PROXIE_UPSTREAM_URL_<TENANT>. The caller's path after /v1/upstream is appended to it."`
+	UpstreamURL   URL    `name:"upstream-url" env:"PROXIE_UPSTREAM_URL" placeholder:"URL" help:"Default upstream base URL for tenants without their own PROXIE_UPSTREAM_URL_<TENANT>. When set, it overrides the built-in provider hosts. Optional: without it, /v1/openai, /v1/anthropic and /v1/gemini use those hosts."`
 	RedisURL      URL    `name:"redis-url" env:"PROXIE_REDIS_URL" placeholder:"URL" help:"Redis URL (rediss:// for TLS). Required when the cache is enabled."`
 	RedisPassword string `name:"redis-password" env:"PROXIE_REDIS_PASSWORD" placeholder:"PASSWORD" help:"Redis password. Prefer the env var, flags show up in the process list. Ignored when the cache is disabled."`
 
@@ -107,9 +107,10 @@ type Tenant struct {
 	Name string
 	// Keys are the accepted proxie keys. Several allow key rotation.
 	Keys []string
-	// UpstreamURL is the base URL the tenant's requests are forwarded to:
-	// its own PROXIE_UPSTREAM_URL_<TENANT>, or the default upstream URL. The
-	// caller's path after /v1/upstream is appended to it.
+	// UpstreamURL is the optional custom upstream. When set, every proxied
+	// request goes there after the path prefix is stripped. When unset,
+	// /v1/openai, /v1/anthropic and /v1/gemini use the built-in provider
+	// hosts, and /v1/upstream has no destination.
 	UpstreamURL *url.URL
 }
 
@@ -469,9 +470,6 @@ func (v *validator) tenants(def URL) map[string]Tenant {
 			}
 		case defValid:
 			t.UpstreamURL = def.URL
-		case def.URL == nil && !def.invalid:
-			v.fail(upstreamURLPrefix+strings.ToUpper(tenant),
-				"required for tenant %q because %s is not set", tenant, defName)
 		}
 		tenants[tenant] = t
 	}

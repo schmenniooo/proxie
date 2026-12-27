@@ -649,6 +649,124 @@ func TestPassThroughForwardsWithoutCaching(t *testing.T) {
 	assert.Equal(t, int32(2), calls.Load())
 }
 
+func TestProviderPrefixStripsPrefixAndForwardsHeaders(t *testing.T) {
+	for _, prefix := range []string{"/v1/openai", "/v1/anthropic", "/v1/gemini"} {
+		t.Run(prefix, func(t *testing.T) {
+			var c captured
+			w := httptest.NewRecorder()
+			req := newBodyRequest(t, http.MethodPost, prefix+"/v1/chat/completions?x=1", `{"model":"m"}`)
+			req.Header.Set("Authorization", "Bearer provider-key")
+			req.Header.Set("x-api-key", "provider-key")
+
+			newServerWithUpstream(t, discard(), c.handler(http.StatusCreated, `{"id":"1"}`), defaultTimeout, defaultMaxRequestBytes).
+				ServeHTTP(w, req)
+
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			assert.Equal(t, "/v1/chat/completions", c.path)
+			assert.Equal(t, "x=1", c.query)
+			assert.JSONEq(t, `{"model":"m"}`, c.body)
+			assert.Equal(t, "Bearer provider-key", c.header.Get("Authorization"))
+			assert.Equal(t, "provider-key", c.header.Get("x-api-key"))
+			assert.Empty(t, c.header.Values(auth.Header))
+			assert.Equal(t, http.StatusCreated, w.Code)
+			assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
+			assert.Equal(t, "r1", w.Header().Get("X-Request-Id"))
+			assert.JSONEq(t, `{"id":"1"}`, w.Body.String())
+		})
+	}
+}
+
+func TestProviderPrefixStreamsUnchanged(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: one\n\n")
+		w.(http.Flusher).Flush()
+		_, _ = io.WriteString(w, "data: two\n\n")
+	})
+	engine := newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0)
+	w := httptest.NewRecorder()
+
+	engine.ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/openai/v1/chat/completions", `{"stream":true}`))
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, cache.Miss, w.Header().Get(cache.Header))
+	assert.Equal(t, "text/event-stream", w.Header().Get("Content-Type"))
+	assert.Equal(t, "data: one\n\ndata: two\n\n", w.Body.String())
+}
+
+func TestCustomUpstreamOverridesBuiltInProvider(t *testing.T) {
+	var customHits, builtInHits atomic.Int32
+	custom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		customHits.Add(1)
+		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
+		_, _ = io.WriteString(w, "custom")
+	}))
+	t.Cleanup(custom.Close)
+	builtIn := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		builtInHits.Add(1)
+	}))
+	t.Cleanup(builtIn.Close)
+
+	engine := newServerWithBuiltIns(t, custom.URL, map[string]string{
+		"/v1/openai":    builtIn.URL,
+		"/v1/anthropic": builtIn.URL,
+		"/v1/gemini":    builtIn.URL,
+	})
+	w := httptest.NewRecorder()
+
+	engine.ServeHTTP(w, newRequest(t, http.MethodPost, "/v1/openai/v1/chat/completions"))
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "custom", w.Body.String())
+	assert.Equal(t, int32(1), customHits.Load())
+	assert.Equal(t, int32(0), builtInHits.Load())
+}
+
+func TestBuiltInProviderRoutingWithoutTenantUpstream(t *testing.T) {
+	hits := map[string]*atomic.Int32{
+		"/v1/openai":    {},
+		"/v1/anthropic": {},
+		"/v1/gemini":    {},
+	}
+	builtIns := map[string]string{}
+	for prefix, counter := range hits {
+		prefix, counter := prefix, counter
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			counter.Add(1)
+			assert.Equal(t, "/v1/models", r.URL.Path)
+			_, _ = io.WriteString(w, prefix)
+		}))
+		t.Cleanup(srv.Close)
+		builtIns[prefix] = srv.URL
+	}
+
+	engine := newServerWithBuiltIns(t, "", builtIns)
+	for prefix := range hits {
+		t.Run(prefix, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, newRequest(t, http.MethodGet, prefix+"/v1/models"))
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, prefix, w.Body.String())
+			assert.Equal(t, int32(1), hits[prefix].Load())
+		})
+	}
+}
+
+func TestUpstreamPrefixWithoutTenantUpstreamIsUnavailable(t *testing.T) {
+	engine := newServerWithBuiltIns(t, "", map[string]string{
+		"/v1/openai":    "http://127.0.0.1:1",
+		"/v1/anthropic": "http://127.0.0.1:1",
+		"/v1/gemini":    "http://127.0.0.1:1",
+	})
+	w := httptest.NewRecorder()
+
+	engine.ServeHTTP(w, newRequest(t, http.MethodPost, "/v1/upstream/v1/messages"))
+
+	assert.Equal(t, http.StatusBadGateway, w.Code)
+	assert.JSONEq(t, `{"error":"upstream unavailable"}`, w.Body.String())
+}
+
 func TestPassThroughRejectsDotSegments(t *testing.T) {
 	var c captured
 	srv := httptest.NewServer(c.handler(http.StatusOK, "{}"))

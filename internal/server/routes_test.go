@@ -50,6 +50,31 @@ func TestPathOutsidePrefixIsNotProxied(t *testing.T) {
 	assert.False(t, called)
 }
 
+func TestProviderPrefixIsProxied(t *testing.T) {
+	for _, prefix := range []string{"/v1/openai", "/v1/anthropic", "/v1/gemini"} {
+		t.Run(prefix, func(t *testing.T) {
+			var (
+				mu   sync.Mutex
+				seen string
+			)
+			upstream := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				seen = r.URL.Path
+			})
+			w := httptest.NewRecorder()
+
+			newServerWithUpstream(t, slog.New(slog.DiscardHandler), upstream, defaultTimeout, defaultMaxRequestBytes).
+				ServeHTTP(w, newRequest(t, http.MethodPost, prefix+"/v1/chat"))
+
+			assert.Equal(t, http.StatusOK, w.Code)
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, "/v1/chat", seen)
+		})
+	}
+}
+
 func TestProxyPortDoesNotServeAdminEndpoints(t *testing.T) {
 	engine := newServer(t, slog.New(slog.DiscardHandler))
 	for _, path := range []string{"/healthz", "/readyz", "/metrics", "/config", "/tenants", "/admin/tenants"} {

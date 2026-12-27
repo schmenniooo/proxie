@@ -7,7 +7,7 @@ default and can be turned off with `PROXIE_CACHE_ENABLED=false`; proxie then
 forwards every request and does not need Redis.
 
 ```
-caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env var)
+caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstream)
                  │
                  └──▶ Redis
 ```
@@ -17,21 +17,23 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
 - A response cache: identical request, stored response. On by default; set
   `PROXIE_CACHE_ENABLED=false` to disable it. Provider-side prompt caching
   hints (for example Anthropic `cache_control`) are out of scope.
-- Provider-agnostic. Each tenant forwards to one upstream base URL set by env
-  var, with a deployment-wide default. There is no provider-specific code.
+- Provider-agnostic forwarding: proxie does not rewrite bodies or add
+  provider-specific headers. Callers may target a built-in host with
+  `/v1/openai`, `/v1/anthropic` or `/v1/gemini`, or send every request to
+  one custom upstream base URL set by env var.
 - Standalone microservice. It is not a Gin middleware library.
 - Redis is the cache store, and only when the cache is enabled. Dynamically
   managed tenants live in a SQLite file (`PROXIE_TENANT_STORE`).
 
 ## Request flow
 
-1. The caller sends a request under `/v1/upstream/` with a proxie key
-   (`X-Proxie-Key`) and the
-   provider key in the provider's normal header (`Authorization` or
+1. The caller sends a request under `/v1/upstream/`, `/v1/openai/`,
+   `/v1/anthropic/` or `/v1/gemini/` with a proxie key (`X-Proxie-Key`) and
+   the provider key in the provider's normal header (`Authorization` or
    `x-api-key`).
-2. proxie checks the proxie key and resolves the tenant and its upstream URL.
-   The proxie key header is removed before forwarding. The provider key is
-   forwarded untouched.
+2. proxie checks the proxie key and resolves the tenant and the upstream
+   for that path. The proxie key header is removed before forwarding. The
+   provider key is forwarded untouched.
 3. When the cache is enabled, proxie builds the cache key and asks Redis.
    When it is disabled, the request is forwarded and nothing is read from
    or written to Redis.
@@ -41,10 +43,25 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
 
 ## Proxying
 
-- The caller supplies the endpoint path, the operator only the host. Callers
-  point their SDK base URL at `http://<proxie>/v1/upstream`; the SDK appends
-  its endpoint as usual. proxie removes the `/v1/upstream` prefix and appends
-  the rest to the tenant's upstream base URL:
+- The caller supplies the endpoint path. proxie removes the path prefix and
+  appends the rest to the resolved upstream base URL.
+
+  Built-in provider prefixes are used only when the tenant has no custom
+  upstream. A custom upstream is `PROXIE_UPSTREAM_URL_<TENANT>`, or
+  `PROXIE_UPSTREAM_URL` when the tenant has no URL of its own. If either
+  value is set, every prefix, including `/v1/openai`, goes to that URL.
+
+  ```
+  SDK base URL       http://proxie:8080/v1/openai
+  SDK request        POST http://proxie:8080/v1/openai/v1/chat/completions
+  forwarded to       POST https://api.openai.com/v1/chat/completions
+
+  /v1/anthropic  →  https://api.anthropic.com
+  /v1/gemini     →  https://generativelanguage.googleapis.com
+  ```
+
+  The original `/v1/upstream` prefix still works and needs a tenant or
+  default upstream URL:
 
   ```
   SDK base URL       http://proxie:8080/v1/upstream
@@ -53,10 +70,20 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
   forwarded to       POST https://api.anthropic.com/v1/messages
   ```
 
+  When a custom upstream is set, the prefix is still stripped, so Azure
+  OpenAI or a local model can sit behind the same provider paths:
+
+  ```
+  SDK request        POST http://proxie:8080/v1/openai/v1/chat/completions
+  tenant upstream    http://ollama:11434
+  forwarded to       POST http://ollama:11434/v1/chat/completions
+  ```
+
   The same tenant can call any endpoint of its provider (`/v1/messages`,
-  `/v1/models`, ...) without config changes. Paths outside the prefix get
-  `404` (after the key check). The version comes first, so later routes of
-  proxie's own API sit next to the proxy under `/v1` (and a `/v2` can follow).
+  `/v1/models`, ...) without config changes.
+  Paths outside the prefixes get `404` (after the key check). The version
+  comes first, so later routes of proxie's own API sit next to the proxy
+  under `/v1` (and a `/v2` can follow).
 - Upstream URLs are therefore base URLs (for example
   `https://api.anthropic.com`), not endpoints like `.../v1/messages`. A base
   URL may carry a path prefix (for example `https://gateway.example/anthropic`
@@ -124,13 +151,14 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
   Environment tenants keep working and cannot be rotated or deleted
   through the API. A stored tenant whose name or key collides with an
   environment tenant fails startup.
-- One upstream URL per tenant: `PROXIE_UPSTREAM_URL_<TENANT>=<url>`, same
-  suffix rules as the keys. Without it the tenant uses `PROXIE_UPSTREAM_URL`.
+- Optional custom upstream per tenant: `PROXIE_UPSTREAM_URL_<TENANT>=<url>`,
+  same suffix rules as the keys. Without it the tenant uses
+  `PROXIE_UPSTREAM_URL` when that is set. Without either, provider prefixes
+  use the built-in hosts and `/v1/upstream` has no destination.
   - Per tenant, not per key: a tenant is the unit of isolation and caching.
-    A tenant that needs two upstreams is configured as two tenants.
-  - Startup fails if a tenant ends up without an upstream URL, or if
-    `PROXIE_UPSTREAM_URL_<TENANT>` names a tenant that has no keys (typo
-    guard).
+    A tenant that needs two custom upstreams is configured as two tenants.
+  - Startup fails if `PROXIE_UPSTREAM_URL_<TENANT>` names a tenant that has
+    no keys (typo guard). A missing upstream URL is allowed.
   - URLs must be absolute `http` or `https`. They are set by the operator, not
     by callers, so private addresses (for example a self-hosted model at
     `http://10.0.0.5`) are allowed.
@@ -159,7 +187,7 @@ not a change to the process environment.
 | `agent_id` | the same caller: one key is one agent |
 
 `internal/auth` resolves both from the key. The request path does not:
-`/v1/upstream`, and later provider prefixes such as `/v1/openai`, map to the
+`/v1/upstream`, `/v1/openai`, `/v1/anthropic` and `/v1/gemini` map to the
 same identity. A missing, unknown or revoked key yields no identity, so an
 audit event cannot be attributed to another agent.
 
@@ -286,8 +314,8 @@ show up in the process list.
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `PROXIE_API_KEY_<TENANT>` | Proxie key(s) of a tenant | at least one required |
-| `PROXIE_UPSTREAM_URL_<TENANT>` | Base URL the tenant's requests are forwarded to (`http`/`https`), for example `https://api.anthropic.com`, not an endpoint like `.../v1/messages`. The caller's path after `/v1/upstream` is appended (see [Proxying](#proxying)) | `PROXIE_UPSTREAM_URL` |
-| `PROXIE_UPSTREAM_URL` | Default upstream base URL for tenants without their own (same form) | required unless every tenant has one |
+| `PROXIE_UPSTREAM_URL_<TENANT>` | Custom upstream base URL (`http`/`https`) that overrides the built-in provider hosts for that tenant. The caller's path after the proxy prefix is appended (see [Proxying](#proxying)) | `PROXIE_UPSTREAM_URL` |
+| `PROXIE_UPSTREAM_URL` | Default custom upstream for tenants without their own (same form). Optional: without it, `/v1/openai`, `/v1/anthropic` and `/v1/gemini` use the built-in hosts | empty |
 | `PROXIE_CACHE_ENABLED` | Store complete responses in Redis. When `false`, proxie runs without Redis and every proxied response is `BYPASS` | `true` |
 | `PROXIE_REDIS_URL` | Redis URL (`rediss://` for TLS). Ignored when the cache is disabled | required when the cache is enabled |
 | `PROXIE_REDIS_PASSWORD` | Redis password. Ignored when the cache is disabled | empty |
@@ -372,7 +400,7 @@ once. One listener dying stops the other as well.
 | `GET /config` | The resolved config as JSON, secrets masked. The same document as `proxie config --json` (`Config.WriteMaskedJSON`, built from `Config.LogValue`). |
 | `GET /tenants` | One object per tenant, sorted by name: `name`, `keys` (the count) and `upstream_url` (password and query removed via `config.RedactURL`). Includes environment and stored tenants. Never the keys or their hashes. |
 | `GET /admin/tenants` | Same list as `GET /tenants`. |
-| `POST /admin/tenants` | Create a stored tenant. Body: `{"name":"...","upstream_url":"..."}` (`upstream_url` optional when `PROXIE_UPSTREAM_URL` is set). `201` with `name`, `keys`, `upstream_url`, `source` and `api_key`. The key is returned only in this response. |
+| `POST /admin/tenants` | Create a stored tenant. Body: `{"name":"...","upstream_url":"..."}`. `upstream_url` is optional: omitted uses `PROXIE_UPSTREAM_URL` when set, otherwise the tenant has no custom upstream and provider prefixes use the built-in hosts. `201` with `name`, `keys`, `upstream_url`, `source` and `api_key`. The key is returned only in this response. |
 | `POST /admin/tenants/:id/rotate-key` | Replace a stored tenant's key. `200` with the new `api_key` once. The previous key stops working immediately. |
 | `DELETE /admin/tenants/:id` | Revoke a stored tenant and its key. `204`. |
 

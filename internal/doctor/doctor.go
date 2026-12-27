@@ -99,10 +99,14 @@ func checkTenantStore(ctx context.Context, cfg config.Config) ([]config.Tenant, 
 	}
 	out := make([]config.Tenant, 0, len(recs))
 	for _, rec := range recs {
-		u, err := url.Parse(rec.UpstreamURL)
-		if err != nil {
-			r.Status, r.Detail = Fail, "stored tenant has an invalid upstream URL"
-			return nil, &r
+		var u *url.URL
+		if rec.UpstreamURL != "" {
+			parsed, err := url.Parse(rec.UpstreamURL)
+			if err != nil {
+				r.Status, r.Detail = Fail, "stored tenant has an invalid upstream URL"
+				return nil, &r
+			}
+			u = parsed
 		}
 		out = append(out, config.Tenant{Name: rec.Name, UpstreamURL: u})
 	}

@@ -190,20 +190,17 @@ func TestRequireProxieKeyMapsIdentity(t *testing.T) {
 }
 
 func TestIdentityIndependentOfPath(t *testing.T) {
-	r := newServer(t, slog.New(slog.DiscardHandler))
-	got := map[string]auth.Identity{}
-	record := func(c *gin.Context) {
-		id, ok := server.IdentityFrom(c)
-		require.True(t, ok)
-		got[c.Request.URL.Path] = id
-	}
-	r.GET("/echo", record)
-	// Provider-style paths are not routed yet; identity is still taken
-	// from the key, so registering them here is enough to observe it.
-	r.GET("/v1/openai/v1/chat/completions", record)
-	r.GET("/v1/anthropic/v1/messages", record)
-	r.GET("/v1/gemini/v1/models", record)
+	logger, buf := bufferLogger()
+	r := newServer(t, logger)
+	var (
+		id    auth.Identity
+		found bool
+	)
+	r.GET("/echo", func(c *gin.Context) {
+		id, found = server.IdentityFrom(c)
+	})
 
+	want := auth.Identity{TenantID: "acme", AgentID: "acme"}
 	for _, path := range []string{
 		"/echo",
 		"/v1/openai/v1/chat/completions",
@@ -211,16 +208,18 @@ func TestIdentityIndependentOfPath(t *testing.T) {
 		"/v1/gemini/v1/models",
 	} {
 		w := httptest.NewRecorder()
-		req := newRequest(t, http.MethodGet, path)
-		r.ServeHTTP(w, req)
+		r.ServeHTTP(w, newRequest(t, http.MethodGet, path))
 		assert.Equal(t, http.StatusOK, w.Code, path)
 	}
 
-	want := auth.Identity{TenantID: "acme", AgentID: "acme"}
-	for path, id := range got {
-		assert.Equal(t, want, id, path)
+	require.True(t, found)
+	assert.Equal(t, want, id)
+
+	for _, line := range bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n")) {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal(line, &entry))
+		assert.Equal(t, "acme", entry["tenant"], entry["path"])
 	}
-	assert.Len(t, got, 4)
 }
 
 func TestMissingOrForeignKeySetsNoIdentity(t *testing.T) {
