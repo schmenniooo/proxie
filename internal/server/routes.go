@@ -18,13 +18,17 @@ func registerRoutes(r *gin.Engine, proxy gin.HandlerFunc) {
 	r.NoRoute(notFoundHandler)
 }
 
-// registerAdminRoutes maps the read-only admin endpoints. They are GET
-// only, so a write is a 404.
+// registerAdminRoutes maps the admin endpoints. Tenant writes live under
+// /admin/tenants; the original GET routes stay read-only.
 func registerAdminRoutes(r *gin.Engine, logger *slog.Logger, opts AdminOptions) {
 	r.GET("/healthz", healthz)
 	r.GET("/readyz", readyz(logger, opts.Pinger, opts.RedisTimeout))
 	r.GET("/metrics", gin.WrapH(opts.Metrics.handler()))
 	r.GET("/config", configHandler(opts.Config))
-	r.GET("/tenants", tenantsHandler(opts.Config))
+	r.GET("/tenants", tenantsHandler(opts.Directory))
+	r.GET("/admin/tenants", tenantsHandler(opts.Directory))
+	r.POST("/admin/tenants", createTenantHandler(opts.Directory))
+	r.DELETE("/admin/tenants/:id", deleteTenantHandler(opts.Directory))
+	r.POST("/admin/tenants/:id/rotate-key", rotateTenantHandler(opts.Directory))
 	r.NoRoute(notFoundHandler)
 }

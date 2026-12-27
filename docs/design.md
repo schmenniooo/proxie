@@ -20,7 +20,8 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
 - Provider-agnostic. Each tenant forwards to one upstream base URL set by env
   var, with a deployment-wide default. There is no provider-specific code.
 - Standalone microservice. It is not a Gin middleware library.
-- Redis is the only store, and only when the cache is enabled.
+- Redis is the cache store, and only when the cache is enabled. Dynamically
+  managed tenants live in a SQLite file (`PROXIE_TENANT_STORE`).
 
 ## Request flow
 
@@ -105,17 +106,24 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
   Building the map also catches keys shared between tenants.
 - Every route on the proxy port needs a key, unknown paths included, so
   callers without a key learn nothing about the routes. `/healthz`,
-  `/readyz`, `/metrics`, `/config` and `/tenants` live on the admin port.
-  They need `X-Proxie-Admin-Token`, not a tenant key. Unknown paths there
-  need the token too.
+  `/readyz`, `/metrics`, `/config`, `/tenants` and `/admin/tenants` live
+  on the admin port. They need `X-Proxie-Admin-Token`, not a tenant key.
+  Unknown paths there need the token too.
 - `PROXIE_ADMIN_API_TOKEN` is that token. It is environment only, like
-  tenant keys, and it sits above the tenants: one token reads every
-  tenant (config, the tenant list, metrics). It is not itself a tenant.
-  Startup fails if it is missing or if it equals a tenant key. A request
-  hashes it once and compares the hash, so the raw token is never compared
-  and never logged.
-- Keys are only ever read from the environment. There is no flag and no
-  global key: every caller authenticates as a tenant.
+  tenant keys, and it sits above the tenants: one token authorizes every
+  admin endpoint (config, the tenant list, metrics, tenant writes). It is
+  not itself a tenant. Startup fails if it is missing or if it equals a
+  tenant key. A request hashes it once and compares the hash, so the raw
+  token is never compared and never logged.
+- Environment keys are read from `PROXIE_API_KEY_<TENANT>`. There is no
+  flag and no global key: every caller authenticates as a tenant.
+- When `PROXIE_TENANT_STORE` is set, the admin API can create, list,
+  rotate and revoke additional tenants at runtime. Those tenants survive
+  a restart. The store keeps only the SHA-256 of each key. The plaintext
+  key is returned once, on create and on rotate, and is never logged.
+  Environment tenants keep working and cannot be rotated or deleted
+  through the API. A stored tenant whose name or key collides with an
+  environment tenant fails startup.
 - One upstream URL per tenant: `PROXIE_UPSTREAM_URL_<TENANT>=<url>`, same
   suffix rules as the keys. Without it the tenant uses `PROXIE_UPSTREAM_URL`.
   - Per tenant, not per key: a tenant is the unit of isolation and caching.
@@ -126,8 +134,9 @@ caller app ──▶ proxie ──▶ LLM provider (any, set per tenant by env v
   - URLs must be absolute `http` or `https`. They are set by the operator, not
     by callers, so private addresses (for example a self-hosted model at
     `http://10.0.0.5`) are allowed.
-- The tenant list is read once at startup. Adding a tenant or changing its
-  upstream URL needs a restart.
+- Environment tenants are read once at startup. Changing an environment
+  tenant or its upstream URL still needs a restart. Stored tenants can be
+  added, rotated and revoked without a restart.
 - Known trade-off: tenants share the capacity of one instance, so a busy
   tenant can slow the others (noisy neighbor). Per-tenant rate limiting is not
   part of v1.
@@ -254,7 +263,8 @@ only: a secret on a command line would show up in the process list.
 | `PROXIE_MAX_ENTRY_BYTES` | Max stored response. Ignored when the cache is disabled | `10485760` |
 | `PROXIE_ADDR` | Proxy listen address | `:8080` |
 | `PROXIE_ADMIN_API_TOKEN` | Admin listener token, sent as `X-Proxie-Admin-Token`. Not a tenant key: it authorizes every admin endpoint. Env only | required |
-| `PROXIE_ADMIN_ADDR` | Admin listen address. Read-only; do not expose it publicly | `:9090` |
+| `PROXIE_ADMIN_ADDR` | Admin listen address. Do not expose it publicly | `:9090` |
+| `PROXIE_TENANT_STORE` | SQLite file for tenants created through the admin API. Empty disables those writes | empty |
 | `PROXIE_UPSTREAM_TIMEOUT` | Upstream, non-streaming, total | `120s` |
 | `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` | Upstream, streaming, time to first piece | `30s` |
 | `PROXIE_STREAM_IDLE_TIMEOUT` | Upstream, streaming, max silence between pieces | `30s` |
@@ -304,8 +314,8 @@ once. One listener dying stops the other as well.
   itself, for VMs where an agent (for example the CloudWatch agent) tails it.
   Rotation renames the file, which tailing agents handle reliably.
 - The admin listener (`PROXIE_ADMIN_ADDR`, default `:9090`) is a second
-  port, never the proxy port. It is read-only. Every request, including an
-  unknown path, needs `X-Proxie-Admin-Token`
+  port, never the proxy port. Tenant writes require `PROXIE_TENANT_STORE`.
+  Every request, including an unknown path, needs `X-Proxie-Admin-Token`
   (`PROXIE_ADMIN_API_TOKEN`). A tenant key does not work there, and the
   admin token does not work on the proxy port. The header is removed
   before the handler runs and is never logged or returned. Do not publish
@@ -322,10 +332,15 @@ once. One listener dying stops the other as well.
 | `GET /readyz` | Readiness. When the cache is disabled, `200` `{"status":"ok","redis":"disabled"}` and Redis is not pinged. When it is enabled, pings Redis within `PROXIE_REDIS_TIMEOUT`. `200` `{"status":"ok","redis":"up"}` when Redis answers, and `200` `{"status":"degraded","redis":"down"}` when it does not. proxie fails open, so a Redis outage must not take every replica out of the load balancer. A failed ping is logged as a warning without the error text, which can repeat the Redis URL. |
 | `GET /metrics` | Prometheus text, scrapable by Grafana or CloudWatch. Counters `proxie_cache_hits_total`, `proxie_cache_misses_total`, `proxie_cache_bypasses_total` and `proxie_errors_total`, plus histogram `proxie_request_duration_seconds`, each with a `tenant` label. When the cache is disabled, every proxied request counts as a bypass. `proxie_errors_total` counts requests proxie failed itself (it could not read, forward or write the response), not an upstream HTTP status that was forwarded. Go runtime and process metrics are on the same scrape. Many tenants inflate the `tenant` label. |
 | `GET /config` | The resolved config as JSON, secrets masked. The same document as `proxie config --json` (`Config.WriteMaskedJSON`, built from `Config.LogValue`). |
-| `GET /tenants` | One object per tenant, sorted by name: `name`, `keys` (the count) and `upstream_url` (password and query removed via `config.RedactURL`). Never the keys or their hashes. |
+| `GET /tenants` | One object per tenant, sorted by name: `name`, `keys` (the count) and `upstream_url` (password and query removed via `config.RedactURL`). Includes environment and stored tenants. Never the keys or their hashes. |
+| `GET /admin/tenants` | Same list as `GET /tenants`. |
+| `POST /admin/tenants` | Create a stored tenant. Body: `{"name":"...","upstream_url":"..."}` (`upstream_url` optional when `PROXIE_UPSTREAM_URL` is set). `201` with `name`, `keys`, `upstream_url`, `source` and `api_key`. The key is returned only in this response. |
+| `POST /admin/tenants/:id/rotate-key` | Replace a stored tenant's key. `200` with the new `api_key` once. The previous key stops working immediately. |
+| `DELETE /admin/tenants/:id` | Revoke a stored tenant and its key. `204`. |
 
-Write endpoints (cache purge, config reload, log level) are out of scope.
-They would need an audit log.
+Writes against an environment tenant get `409`. Writes without
+`PROXIE_TENANT_STORE` get `503`. Other admin write endpoints (cache purge,
+config reload, log level) are out of scope. They would need an audit log.
 
 ## Package layout
 
@@ -342,6 +357,7 @@ internal/keygen/   canonicalization and cache key building
 internal/cache/    Cache interface and Redis implementation, hit/miss flow, coalescing
 internal/proxy/    reverse proxy to the tenant's upstream
 internal/auth/     proxie key check, admin token check and tenant lookup (tenants are loaded in config)
+internal/tenants/  SQLite tenant store and the live directory of env plus stored tenants
 ```
 
 Handlers are the starting point of business logic. `server.go` only builds the
@@ -392,7 +408,7 @@ milestone is done in the pull request that is linked or currently open.
 - Per-tenant rate limiting (noisy neighbor).
 - Redis lock to coalesce across replicas.
 - Opt-in to finish abandoned streams.
-- Changing tenants or their upstream URLs without a restart (management API,
-  audit log of changes).
+- Audit log of tenant management API calls.
+- Changing a stored tenant's upstream URL without a restart.
 - Admin write endpoints (cache purge, runtime config reload, log level)
   and an audit log of those calls.

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,9 @@ import (
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
+	"github.com/schmenniooo/proxie/internal/proxy"
 	"github.com/schmenniooo/proxie/internal/server"
+	"github.com/schmenniooo/proxie/internal/tenants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -322,10 +325,159 @@ func TestAdminConfigAndTenantsHideSecrets(t *testing.T) {
 	engine := newAdmin(t, nil, nil, nil, 0)
 	sum := sha256.Sum256([]byte("keysecret1"))
 	hash := hex.EncodeToString(sum[:])
-	for _, path := range []string{"/config", "/tenants", "/healthz", "/readyz", "/metrics"} {
+	for _, path := range []string{"/config", "/tenants", "/admin/tenants", "/healthz", "/readyz", "/metrics"} {
 		body := adminGet(t, engine, path+"?key=querysecret").Body.String()
 		for _, secret := range []string{"keysecret1", "keysecret2", "zetasecret", "upstreamsecret", "querysecret", "urlsecret", "envsecret", adminToken, hash} {
 			assert.NotContains(t, body, secret, path)
 		}
 	}
+}
+
+func newAdminWithStore(t *testing.T, logger *slog.Logger) (*gin.Engine, *tenants.Directory, *gin.Engine) {
+	t.Helper()
+	if logger == nil {
+		logger = discard()
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+	u, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+
+	cfg := adminConfig(t)
+	for name, tenant := range cfg.Tenants {
+		tenant.UpstreamURL = u
+		cfg.Tenants[name] = tenant
+	}
+	store, err := tenants.OpenSQLite(filepath.Join(t.TempDir(), "tenants.db"))
+	require.NoError(t, err)
+	dir, err := tenants.NewDirectory(t.Context(), cfg.Tenants, store, u, cfg.AdminAPIToken)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dir.Close() })
+	token, err := auth.NewAdminToken(cfg.AdminAPIToken)
+	require.NoError(t, err)
+	admin := server.NewAdmin(logger, server.AdminOptions{
+		Config:       cfg,
+		Token:        token,
+		Pinger:       pingFunc(func(context.Context) error { return nil }),
+		RedisTimeout: time.Second,
+		Metrics:      server.NewMetrics(),
+		Directory:    dir,
+	})
+	trips := cache.NewLayer(logger, newMemCache(), proxy.New(proxy.Options{Timeout: time.Second}), cache.LayerOptions{
+		TTL:           time.Hour,
+		MaxEntryBytes: defaultMaxEntryBytes,
+		KeyHeaders:    config.DefaultKeyHeaders,
+	})
+	return admin, dir, server.New(logger, dir.Auth(), trips, 10, server.NewMetrics())
+}
+
+func adminJSON(t *testing.T, engine *gin.Engine, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	var rdr *strings.Reader
+	if body != "" {
+		rdr = strings.NewReader(body)
+	} else {
+		rdr = strings.NewReader("")
+	}
+	req := httptest.NewRequestWithContext(t.Context(), method, target, rdr)
+	req.Header.Set(auth.AdminHeader, adminToken)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	engine.ServeHTTP(w, req)
+	return w
+}
+
+func TestAdminTenantEndpointsRequireTheAdminToken(t *testing.T) {
+	engine, _, _ := newAdminWithStore(t, nil)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/admin/tenants"},
+		{http.MethodGet, "/admin/tenants"},
+		{http.MethodDelete, "/admin/tenants/beta"},
+		{http.MethodPost, "/admin/tenants/beta/rotate-key"},
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, strings.NewReader(`{"name":"beta"}`))
+		engine.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusUnauthorized, w.Code, tc.method+" "+tc.path)
+		assert.JSONEq(t, `{"error":"missing or invalid admin token"}`, w.Body.String())
+	}
+}
+
+func TestAdminCreatesListsRotatesAndRevokesTenants(t *testing.T) {
+	logger, buf := bufferLogger()
+	admin, _, proxy := newAdminWithStore(t, logger)
+
+	created := adminJSON(t, admin, http.MethodPost, "/admin/tenants", `{"name":"beta"}`)
+	require.Equal(t, http.StatusCreated, created.Code, created.Body.String())
+	var createdBody map[string]any
+	require.NoError(t, json.Unmarshal(created.Body.Bytes(), &createdBody))
+	apiKey, _ := createdBody["api_key"].(string)
+	require.NotEmpty(t, apiKey)
+	assert.Equal(t, "beta", createdBody["name"])
+	assert.NotContains(t, buf.String(), apiKey)
+
+	listed := adminJSON(t, admin, http.MethodGet, "/admin/tenants", "")
+	require.Equal(t, http.StatusOK, listed.Code)
+	assert.Contains(t, listed.Body.String(), `"name":"beta"`)
+	assert.NotContains(t, listed.Body.String(), apiKey)
+	sum := sha256.Sum256([]byte(apiKey))
+	assert.NotContains(t, listed.Body.String(), hex.EncodeToString(sum[:]))
+
+	legacy := adminGet(t, admin, "/tenants")
+	assert.Contains(t, legacy.Body.String(), `"name":"beta"`)
+	assert.NotContains(t, legacy.Body.String(), apiKey)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	req.Header.Set(auth.Header, apiKey)
+	proxy.ServeHTTP(w, req)
+	assert.NotEqual(t, http.StatusUnauthorized, w.Code)
+
+	rotated := adminJSON(t, admin, http.MethodPost, "/admin/tenants/beta/rotate-key", "")
+	require.Equal(t, http.StatusOK, rotated.Code, rotated.Body.String())
+	var rotatedBody map[string]any
+	require.NoError(t, json.Unmarshal(rotated.Body.Bytes(), &rotatedBody))
+	newKey, _ := rotatedBody["api_key"].(string)
+	require.NotEmpty(t, newKey)
+	assert.NotEqual(t, apiKey, newKey)
+	assert.NotContains(t, buf.String(), newKey)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	req.Header.Set(auth.Header, apiKey)
+	proxy.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	req.Header.Set(auth.Header, newKey)
+	proxy.ServeHTTP(w, req)
+	assert.NotEqual(t, http.StatusUnauthorized, w.Code)
+
+	deleted := adminJSON(t, admin, http.MethodDelete, "/admin/tenants/beta", "")
+	assert.Equal(t, http.StatusNoContent, deleted.Code)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	req.Header.Set(auth.Header, newKey)
+	proxy.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+
+	envKey := httptest.NewRecorder()
+	envReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	envReq.Header.Set(auth.Header, "keysecret1")
+	proxy.ServeHTTP(envKey, envReq)
+	assert.NotEqual(t, http.StatusUnauthorized, envKey.Code)
+}
+
+func TestAdminRejectsMutatingEnvironmentTenants(t *testing.T) {
+	admin, _, _ := newAdminWithStore(t, nil)
+	rotated := adminJSON(t, admin, http.MethodPost, "/admin/tenants/acme/rotate-key", "")
+	assert.Equal(t, http.StatusConflict, rotated.Code)
+	deleted := adminJSON(t, admin, http.MethodDelete, "/admin/tenants/acme", "")
+	assert.Equal(t, http.StatusConflict, deleted.Code)
 }

@@ -2,12 +2,14 @@
 package server
 
 import (
+	"context"
 	"log/slog"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/config"
+	"github.com/schmenniooo/proxie/internal/tenants"
 )
 
 // New returns a Gin engine with middleware and all routes registered. Every
@@ -36,12 +38,22 @@ type AdminOptions struct {
 	RedisTimeout time.Duration
 	// Metrics is the Prometheus registry shared with the proxy.
 	Metrics *Metrics
+	// Directory is the live tenant set. Nil builds one from Config.Tenants
+	// with no persistent store, so existing read-only admin tests keep working.
+	Directory *tenants.Directory
 }
 
 // NewAdmin returns the engine for the admin listener. It uses the same
 // access log and recovery middleware as the proxy. It checks the admin
 // token instead of a proxie key.
 func NewAdmin(logger *slog.Logger, opts AdminOptions) *gin.Engine {
+	if opts.Directory == nil && opts.Config != nil {
+		dir, err := tenants.NewDirectory(context.Background(), opts.Config.Tenants, nil, opts.Config.UpstreamURL.URL, opts.Config.AdminAPIToken)
+		if err != nil {
+			panic(err)
+		}
+		opts.Directory = dir
+	}
 	r := gin.New()
 	r.Use(accessLog(logger), recovery(logger), requireAdminToken(opts.Token))
 	registerAdminRoutes(r, logger, opts)

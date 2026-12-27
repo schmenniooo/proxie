@@ -32,9 +32,12 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
   `https://api.openai.com`, a local model, or any other `http`/`https`
   base URL). The same tenant can call any endpoint of its provider.
 - **Multi-tenant auth.** Callers send `X-Proxie-Key`. Each tenant has its
-  own keys and optional upstream URL. Keys stay in the environment, are
-  compared as hashes, and are never logged. proxie never holds provider
-  keys: `Authorization` and `x-api-key` are forwarded untouched.
+  own keys and optional upstream URL. Environment keys stay in
+  `PROXIE_API_KEY_<TENANT>`. With `PROXIE_TENANT_STORE` set, the admin API
+  can create more tenants at runtime; only key hashes are stored, and the
+  plaintext key is returned once. Keys are compared as hashes and never
+  logged. proxie never holds provider keys: `Authorization` and `x-api-key`
+  are forwarded untouched.
 - **Streaming.** `Content-Type: text/event-stream` responses are passed
   through as they arrive. A stream is stored only after a clean 2xx end.
   Streaming requests are not coalesced.
@@ -46,8 +49,8 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
   is unreachable at startup and the cache is enabled, proxie exits.
 - **CLI.** One binary: `serve`, `doctor`, `config`, `version`.
 - **Admin listener.** Health, readiness, Prometheus metrics, masked
-  config, and the tenant list on a separate port. Read-only, token
-  protected, not meant to be public.
+  config, the tenant list, and tenant create/rotate/revoke on a separate
+  port. Token protected, not meant to be public.
 - **Safe logs.** Structured logs never include prompts, bodies, headers,
   query strings, or keys.
 
@@ -162,11 +165,17 @@ No command prints prompts, bodies or keys.
 ## Admin
 
 Health, readiness, metrics, config and tenants are served on
-`PROXIE_ADMIN_ADDR` (default `:9090`), not on the proxy port. The listener
-is read-only. Send `X-Proxie-Admin-Token` with `PROXIE_ADMIN_API_TOKEN`.
-That token is not a tenant key: it can read every tenant. Do not publish
-the port. `task run` does not map it. Probe `/healthz` and `/readyz`, and
-scrape `/metrics`, from a private network.
+`PROXIE_ADMIN_ADDR` (default `:9090`), not on the proxy port. Send
+`X-Proxie-Admin-Token` with `PROXIE_ADMIN_API_TOKEN`. That token is not a
+tenant key: it authorizes every admin endpoint. Do not publish the port.
+`task run` does not map it. Probe `/healthz` and `/readyz`, and scrape
+`/metrics`, from a private network.
+
+Set `PROXIE_TENANT_STORE` to a writable SQLite path to manage tenants at
+runtime: `POST /admin/tenants`, `GET /admin/tenants`,
+`POST /admin/tenants/:id/rotate-key`, `DELETE /admin/tenants/:id`. Create
+and rotate return the plaintext key once. Environment tenants stay in
+place and cannot be changed through this API.
 
 `/healthz` does not check Redis, so a Redis outage does not restart proxie.
 When the cache is disabled, `/readyz` reports `"redis": "disabled"` and

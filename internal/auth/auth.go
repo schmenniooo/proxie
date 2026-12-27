@@ -12,6 +12,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/schmenniooo/proxie/internal/config"
 )
@@ -29,6 +30,10 @@ type keyHash [sha256.Size]byte
 
 func hashKey(key string) keyHash { return sha256.Sum256([]byte(key)) }
 
+// HashKey returns the SHA-256 of key. Callers store and compare hashes,
+// never the raw key.
+func HashKey(key string) [sha256.Size]byte { return hashKey(key) }
+
 // Authenticator answers "which tenant owns this key?".
 //
 // config.Tenant lists keys per tenant, which is the wrong direction for a
@@ -39,6 +44,7 @@ func hashKey(key string) keyHash { return sha256.Sum256([]byte(key)) }
 // with the number of keys and the raw key is never compared: lookup timing
 // can only depend on the hash, which reveals nothing usable about the key.
 type Authenticator struct {
+	mu    sync.RWMutex
 	byKey map[keyHash]config.Tenant
 }
 
@@ -92,9 +98,64 @@ func (t *AdminToken) Allows(token string) bool {
 // Lookup returns the tenant that owns key. An empty or unknown key matches
 // no tenant.
 func (a *Authenticator) Lookup(key string) (config.Tenant, bool) {
-	if key == "" {
+	if a == nil || key == "" {
 		return config.Tenant{}, false
 	}
-	tenant, ok := a.byKey[hashKey(key)]
+	return a.LookupHash(hashKey(key))
+}
+
+// LookupHash returns the tenant that owns hash.
+func (a *Authenticator) LookupHash(hash [sha256.Size]byte) (config.Tenant, bool) {
+	if a == nil {
+		return config.Tenant{}, false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	tenant, ok := a.byKey[hash]
 	return tenant, ok
+}
+
+// PutHashed indexes tenant under hashes, replacing any previous hashes of
+// the same tenant name. A hash that already belongs to another tenant is
+// rejected. Errors never repeat a key.
+func (a *Authenticator) PutHashed(tenant config.Tenant, hashes [][sha256.Size]byte) error {
+	if a == nil {
+		return errors.New("authenticator is nil")
+	}
+	if tenant.Name == "" {
+		return errors.New("tenant name is empty")
+	}
+	if len(hashes) == 0 {
+		return fmt.Errorf("tenant %q has an empty key", tenant.Name)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, h := range hashes {
+		if owner, taken := a.byKey[h]; taken && owner.Name != tenant.Name {
+			return fmt.Errorf("tenant %q shares a key with tenant %q", tenant.Name, owner.Name)
+		}
+	}
+	for h, owner := range a.byKey {
+		if owner.Name == tenant.Name {
+			delete(a.byKey, h)
+		}
+	}
+	for _, h := range hashes {
+		a.byKey[h] = tenant
+	}
+	return nil
+}
+
+// Remove drops every key of the named tenant.
+func (a *Authenticator) Remove(name string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for h, owner := range a.byKey {
+		if owner.Name == name {
+			delete(a.byKey, h)
+		}
+	}
 }

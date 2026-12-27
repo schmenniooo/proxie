@@ -2,6 +2,7 @@ package doctor_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/doctor"
+	"github.com/schmenniooo/proxie/internal/tenants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -202,4 +204,31 @@ func TestWriteJSON(t *testing.T) {
 	var got []map[string]string
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &got))
 	assert.Equal(t, []map[string]string{{"check": "config", "status": "pass"}}, got)
+}
+
+func TestRunChecksTheTenantStore(t *testing.T) {
+	t.Parallel()
+
+	mr := miniredis.RunT(t)
+	upstream := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(upstream.Close)
+	cfg := newConfig(t, mr.Addr(), upstream.URL)
+	cfg.TenantStore = filepath.Join(t.TempDir(), "tenants.db")
+
+	store, err := tenants.OpenSQLite(cfg.TenantStore)
+	require.NoError(t, err)
+	sum := sha256.Sum256([]byte("stored-secret"))
+	require.NoError(t, store.Create(t.Context(), tenants.Record{
+		Name: "beta", KeyHash: sum[:], UpstreamURL: upstream.URL,
+	}))
+	require.NoError(t, store.Close())
+
+	results := doctor.Run(t.Context(), cfg, nil)
+	got := byCheck(results)
+
+	assert.False(t, doctor.Failed(results))
+	assert.Equal(t, "2 tenant(s)", got["config"].Detail)
+	assert.Equal(t, doctor.Pass, got["tenant store"].Status)
+	assert.Contains(t, got["tenant store"].Detail, "1 stored tenant")
+	assert.NotContains(t, got["tenant store"].Detail, "stored-secret")
 }

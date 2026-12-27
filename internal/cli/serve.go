@@ -15,6 +15,7 @@ import (
 	"github.com/schmenniooo/proxie/internal/logging"
 	"github.com/schmenniooo/proxie/internal/proxy"
 	"github.com/schmenniooo/proxie/internal/server"
+	"github.com/schmenniooo/proxie/internal/tenants"
 )
 
 // ServeCmd runs the proxy until ctx is cancelled.
@@ -26,10 +27,20 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
 
-	authenticator, err := auth.New(cfg.Tenants)
+	var store tenants.Store
+	if cfg.TenantStore != "" {
+		sqlite, err := tenants.OpenSQLite(cfg.TenantStore)
+		if err != nil {
+			return fmt.Errorf("invalid configuration:\n%w", err)
+		}
+		defer func() { _ = sqlite.Close() }()
+		store = sqlite
+	}
+	directory, err := tenants.NewDirectory(ctx, cfg.Tenants, store, cfg.UpstreamURL.URL, cfg.AdminAPIToken)
 	if err != nil {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
+	authenticator := directory.Auth()
 
 	logger, logFile, err := logging.New(cfg.Log, stdout)
 	if err != nil {
@@ -109,6 +120,7 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 			Pinger:       pinger,
 			RedisTimeout: cfg.RedisTimeout,
 			Metrics:      metrics,
+			Directory:    directory,
 		})},
 	}, logger, cfg.ShutdownTimeout); err != nil {
 		logger.Error("server stopped with error", slog.Any("error", err))

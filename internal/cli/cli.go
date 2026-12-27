@@ -19,10 +19,11 @@ const name = "proxie"
 const description = `A caching reverse proxy for LLM APIs.
 
 Every flag falls back to the PROXIE_* environment variable shown next to it,
-then to its default. Tenants are configured through the environment only:
-PROXIE_API_KEY_<TENANT> (comma-separated keys) and optionally
-PROXIE_UPSTREAM_URL_<TENANT>. The admin listener uses PROXIE_ADMIN_API_TOKEN,
-also environment only. It is not a tenant key.`
+then to its default. Environment tenants use PROXIE_API_KEY_<TENANT>
+(comma-separated keys) and optionally PROXIE_UPSTREAM_URL_<TENANT>.
+PROXIE_TENANT_STORE enables runtime tenant management on the admin
+listener. The admin listener uses PROXIE_ADMIN_API_TOKEN, environment
+only. It is not a tenant key.`
 
 // CLI is the root command. The embedded config makes every setting a flag
 // that all commands share.
