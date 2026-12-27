@@ -138,27 +138,29 @@ A proxie tenant is one caller, and one caller is one agent. The proxie key
 is that identity: it is checked in constant time and cannot be chosen or
 overridden by the caller. There is no extra identity header.
 
-The customer company is a separate ID, `PROXIE_CUSTOMER_ID`. Every caller of
-one proxie process belongs to that company. After a successful key check,
-proxie maps the caller to generic metadata:
+The tenant is resolved from the agent's API key. proxie hashes
+`X-Proxie-Key`, looks up the tenant that owns it, and uses that tenant
+for both IDs. There is no customer-id setting and no identity header.
+A new caller is a new key (environment, or later the admin listener),
+not a change to the process environment.
 
 | Event field | Source |
 | --- | --- |
-| `tenant_id` | `PROXIE_CUSTOMER_ID` (the customer company) |
-| `agent_id` | the proxie tenant name (the caller / agent) |
+| `tenant_id` | the tenant resolved from the API key |
+| `agent_id` | the same caller: one key is one agent |
 
 `internal/auth` resolves both from the key. The request path does not:
 `/v1/upstream`, and later provider prefixes such as `/v1/openai`, map to the
 same identity. A missing, unknown or revoked key yields no identity, so an
 audit event cannot be attributed to another agent.
 
-The same mapping applies to tenants from `PROXIE_API_KEY_<TENANT>` and to
+The same lookup applies to tenants from `PROXIE_API_KEY_<TENANT>` and to
 tenants created, rotated or revoked at runtime through the admin listener.
 `auth.Authenticator.Replace` rebuilds the key index so those changes take
-effect without a restart. Several keys on one tenant (rotation) still map
-to the same `agent_id`.
+effect without a restart. Several keys on one tenant (rotation) still
+resolve to the same tenant and agent.
 
-When `PROXIE_AUDIT_ENABLED` is true, startup requires `PROXIE_CUSTOMER_ID`,
+When `PROXIE_AUDIT_ENABLED` is true, startup requires
 `PROXIE_AUDIT_BACKEND_URL` and `PROXIE_AUDIT_INGEST_KEY`, and reports every
 missing or invalid value together. The ingest key is environment only and
 is never logged.
@@ -298,8 +300,7 @@ show up in the process list.
 | `PROXIE_LOG_FILE_MAX_MB` | Rotate the log file at this size | `100` |
 | `PROXIE_LOG_FILE_MAX_BACKUPS` | Rotated log files to keep (`0` keeps all) | `5` |
 | `PROXIE_LOG_FILE_MAX_AGE_DAYS` | Delete rotated log files older than this (`0` keeps them) | `14` |
-| `PROXIE_AUDIT_ENABLED` | Require the audit identity settings below | `false` |
-| `PROXIE_CUSTOMER_ID` | Customer company ID, written as `tenant_id` on audit events. A proxie tenant is the agent, not this ID | required when audit is enabled |
+| `PROXIE_AUDIT_ENABLED` | Require the audit backend URL and ingest key | `false` |
 | `PROXIE_AUDIT_BACKEND_URL` | Audit backend base URL (`http`/`https`) | required when audit is enabled |
 | `PROXIE_AUDIT_INGEST_KEY` | Credential for the audit backend. Env only | required when audit is enabled |
 

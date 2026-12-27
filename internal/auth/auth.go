@@ -4,9 +4,9 @@
 // internal/config. Keys are environment only and never logged.
 //
 // One proxie key identifies one caller. That caller is the agent: the
-// mapping cannot be set or overridden by a request header. The customer
-// company is a separate ID (PROXIE_CUSTOMER_ID), shared by every caller of
-// this process. Audit events copy TenantID and AgentID from Identity.
+// mapping cannot be set or overridden by a request header. Looking up the
+// key resolves the tenant that owns it. Audit events copy TenantID and
+// AgentID from Identity.
 package auth
 
 import (
@@ -35,11 +35,11 @@ type keyHash [sha256.Size]byte
 
 func hashKey(key string) keyHash { return sha256.Sum256([]byte(key)) }
 
-// Identity is the generic metadata of an authenticated caller. TenantID is
-// the customer company (PROXIE_CUSTOMER_ID). AgentID is the proxie tenant
-// name: one key (or a rotation set of keys) is one agent. Audit events copy
-// these two fields so the backend can keep a separate hash chain per
-// tenant and agent. The request path does not affect them.
+// Identity is the generic metadata of an authenticated caller. Both IDs
+// come from the tenant that owns the API key: TenantID and AgentID are
+// that tenant's name. One key (or a rotation set of keys) is one agent.
+// Audit events copy these two fields so the backend can keep a separate
+// hash chain per tenant and agent. The request path does not affect them.
 type Identity struct {
 	TenantID string
 	AgentID  string
@@ -67,22 +67,20 @@ func (id Identity) Meta() map[string]string {
 // runtime (the admin listener) take effect without a restart. Environment
 // tenants are loaded once and passed in the same map.
 type Authenticator struct {
-	mu         sync.RWMutex
-	byKey      map[keyHash]config.Tenant
-	customerID string
+	mu    sync.RWMutex
+	byKey map[keyHash]config.Tenant
 }
 
-// New indexes the configured tenants by key hash. customerID is the
-// customer company written on every Identity; it may be empty when audit
-// is disabled. New fails if a key belongs to more than one tenant (config
-// already rejects this; New checks again so it is safe to call with any
-// input). Errors never repeat a key.
-func New(tenants map[string]config.Tenant, customerID string) (*Authenticator, error) {
+// New indexes the configured tenants by key hash. New fails if a key
+// belongs to more than one tenant (config already rejects this; New
+// checks again so it is safe to call with any input). Errors never
+// repeat a key.
+func New(tenants map[string]config.Tenant) (*Authenticator, error) {
 	byKey, err := indexTenants(tenants)
 	if err != nil {
 		return nil, err
 	}
-	return &Authenticator{byKey: byKey, customerID: strings.TrimSpace(customerID)}, nil
+	return &Authenticator{byKey: byKey}, nil
 }
 
 // Replace swaps in a new tenant set. A failed Replace leaves the previous
@@ -156,12 +154,13 @@ func (a *Authenticator) Lookup(key string) (config.Tenant, bool) {
 }
 
 // Identity returns the tenant_id and agent_id of the caller that owns key.
-// A missing, unknown or revoked key matches no identity, so a later audit
-// event cannot be attributed to another agent.
+// The key is hashed and looked up; the tenant that owns it is the
+// identity. A missing, unknown or revoked key matches no identity, so a
+// later audit event cannot be attributed to another agent.
 func (a *Authenticator) Identity(key string) (Identity, bool) {
 	tenant, ok := a.Lookup(key)
 	if !ok {
 		return Identity{}, false
 	}
-	return Identity{TenantID: a.customerID, AgentID: tenant.Name}, true
+	return Identity{TenantID: tenant.Name, AgentID: tenant.Name}, true
 }

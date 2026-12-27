@@ -185,8 +185,8 @@ func TestRequireProxieKeyMapsIdentity(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	require.True(t, found)
-	assert.Equal(t, auth.Identity{TenantID: testCustomerID, AgentID: "acme"}, id)
-	assert.Equal(t, map[string]string{"tenant_id": testCustomerID, "agent_id": "acme"}, id.Meta())
+	assert.Equal(t, auth.Identity{TenantID: "acme", AgentID: "acme"}, id)
+	assert.Equal(t, map[string]string{"tenant_id": "acme", "agent_id": "acme"}, id.Meta())
 }
 
 func TestIdentityIndependentOfPath(t *testing.T) {
@@ -216,7 +216,7 @@ func TestIdentityIndependentOfPath(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code, path)
 	}
 
-	want := auth.Identity{TenantID: testCustomerID, AgentID: "acme"}
+	want := auth.Identity{TenantID: "acme", AgentID: "acme"}
 	for path, id := range got {
 		assert.Equal(t, want, id, path)
 	}
@@ -250,7 +250,7 @@ func TestIdentityFollowsRuntimeKeyChanges(t *testing.T) {
 	tenants := map[string]config.Tenant{
 		"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u},
 	}
-	a, err := auth.New(tenants, testCustomerID)
+	a, err := auth.New(tenants)
 	require.NoError(t, err)
 	layer := cache.NewLayer(discard(), newMemCache(), proxy.New(proxy.Options{Timeout: defaultTimeout}), cache.LayerOptions{
 		TTL:           time.Hour,
@@ -277,7 +277,7 @@ func TestIdentityFollowsRuntimeKeyChanges(t *testing.T) {
 	tenants["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"gamma-key"}, UpstreamURL: u}
 	require.NoError(t, a.Replace(tenants))
 	require.Equal(t, http.StatusOK, serve("gamma-key").Code)
-	assert.Equal(t, auth.Identity{TenantID: testCustomerID, AgentID: "gamma"}, id)
+	assert.Equal(t, auth.Identity{TenantID: "gamma", AgentID: "gamma"}, id)
 
 	tenants["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"gamma-new"}, UpstreamURL: u}
 	require.NoError(t, a.Replace(tenants))

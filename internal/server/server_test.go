@@ -27,9 +27,6 @@ var _ server.Pinger = (*cache.Redis)(nil)
 // testKey is the proxie key of tenant "acme" in newServer.
 const testKey = "acme-key"
 
-// testCustomerID is the customer company mapped to tenant_id in newServer.
-const testCustomerID = "cust-1"
-
 const (
 	defaultTimeout         = 120 * time.Second
 	defaultMaxRequestBytes = 10485760
@@ -103,7 +100,7 @@ func newStreamEngine(t *testing.T, upstream http.Handler, timeout, first, idle t
 	t.Cleanup(srv.Close)
 	u, err := url.Parse(srv.URL)
 	require.NoError(t, err)
-	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u}}, testCustomerID)
+	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u}})
 	require.NoError(t, err)
 	layer := cache.NewLayer(discard(), newMemCache(), proxy.New(proxy.Options{
 		Timeout:                timeout,
@@ -133,7 +130,7 @@ func newServerWithMetrics(t *testing.T, logger *slog.Logger, rawURL string, time
 	}
 	u, err := url.Parse(rawURL)
 	require.NoError(t, err)
-	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u}}, testCustomerID)
+	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u}})
 	require.NoError(t, err)
 	layer := cache.NewLayer(logger, newMemCache(), proxy.New(proxy.Options{Timeout: timeout}), cache.LayerOptions{
 		TTL:           time.Hour,

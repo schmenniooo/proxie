@@ -33,7 +33,7 @@ func TestNewAdminTokenRejectsEmpty(t *testing.T) {
 }
 
 func TestLookupResolvesTenant(t *testing.T) {
-	a, err := auth.New(tenants(), "cust-1")
+	a, err := auth.New(tenants())
 	require.NoError(t, err)
 
 	for key, want := range map[string]string{"acme-old": "acme", "acme-new": "acme", "beta-key": "beta"} {
@@ -44,7 +44,7 @@ func TestLookupResolvesTenant(t *testing.T) {
 }
 
 func TestLookupRejectsUnknownAndEmptyKeys(t *testing.T) {
-	a, err := auth.New(tenants(), "cust-1")
+	a, err := auth.New(tenants())
 	require.NoError(t, err)
 
 	for _, key := range []string{"", "nope", "acme-old ", "ACME-OLD"} {
@@ -54,19 +54,19 @@ func TestLookupRejectsUnknownAndEmptyKeys(t *testing.T) {
 }
 
 func TestIdentityMapsCallerToCustomerAndAgent(t *testing.T) {
-	a, err := auth.New(tenants(), "  cust-1  ")
+	a, err := auth.New(tenants())
 	require.NoError(t, err)
 
-	for key, agent := range map[string]string{"acme-old": "acme", "acme-new": "acme", "beta-key": "beta"} {
+	for key, tenant := range map[string]string{"acme-old": "acme", "acme-new": "acme", "beta-key": "beta"} {
 		id, ok := a.Identity(key)
 		require.True(t, ok, key)
-		assert.Equal(t, auth.Identity{TenantID: "cust-1", AgentID: agent}, id, key)
-		assert.Equal(t, map[string]string{"tenant_id": "cust-1", "agent_id": agent}, id.Meta(), key)
+		assert.Equal(t, auth.Identity{TenantID: tenant, AgentID: tenant}, id, key)
+		assert.Equal(t, map[string]string{"tenant_id": tenant, "agent_id": tenant}, id.Meta(), key)
 	}
 }
 
 func TestIdentityRejectsUnknownAndEmptyKeys(t *testing.T) {
-	a, err := auth.New(tenants(), "cust-1")
+	a, err := auth.New(tenants())
 	require.NoError(t, err)
 
 	for _, key := range []string{"", "nope", "beta-key "} {
@@ -78,7 +78,7 @@ func TestIdentityRejectsUnknownAndEmptyKeys(t *testing.T) {
 }
 
 func TestReplaceFollowsCreateRotateAndRevoke(t *testing.T) {
-	a, err := auth.New(tenants(), "cust-1")
+	a, err := auth.New(tenants())
 	require.NoError(t, err)
 
 	created := tenants()
@@ -87,7 +87,7 @@ func TestReplaceFollowsCreateRotateAndRevoke(t *testing.T) {
 
 	id, ok := a.Identity("gamma-key")
 	require.True(t, ok)
-	assert.Equal(t, auth.Identity{TenantID: "cust-1", AgentID: "gamma"}, id)
+	assert.Equal(t, auth.Identity{TenantID: "gamma", AgentID: "gamma"}, id)
 
 	rotated := tenants()
 	rotated["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"gamma-new"}}
@@ -98,7 +98,7 @@ func TestReplaceFollowsCreateRotateAndRevoke(t *testing.T) {
 	id, ok = a.Identity("gamma-new")
 	require.True(t, ok)
 	assert.Equal(t, "gamma", id.AgentID)
-	assert.Equal(t, "cust-1", id.TenantID)
+	assert.Equal(t, "gamma", id.TenantID)
 
 	require.NoError(t, a.Replace(tenants()))
 	_, ok = a.Identity("gamma-new")
@@ -109,7 +109,7 @@ func TestReplaceFollowsCreateRotateAndRevoke(t *testing.T) {
 }
 
 func TestReplaceKeepsPreviousIndexOnError(t *testing.T) {
-	a, err := auth.New(tenants(), "cust-1")
+	a, err := auth.New(tenants())
 	require.NoError(t, err)
 
 	bad := tenants()
@@ -127,7 +127,7 @@ func TestNewRejectsSharedKeyWithoutRepeatingIt(t *testing.T) {
 	ts := tenants()
 	ts["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"beta-key"}}
 
-	_, err := auth.New(ts, "cust-1")
+	_, err := auth.New(ts)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `tenant "gamma" shares a key with tenant "beta"`)
@@ -135,7 +135,7 @@ func TestNewRejectsSharedKeyWithoutRepeatingIt(t *testing.T) {
 }
 
 func TestNewRejectsEmptyKey(t *testing.T) {
-	_, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{""}}}, "")
+	_, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{""}}})
 
 	require.Error(t, err)
 }

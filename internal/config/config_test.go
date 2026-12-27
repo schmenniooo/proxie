@@ -81,7 +81,6 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, ":9090", cfg.AdminAddr)
 	assert.Equal(t, "admin-token", cfg.AdminAPIToken)
 	assert.False(t, cfg.AuditEnabled)
-	assert.Empty(t, cfg.CustomerID)
 	assert.Nil(t, cfg.AuditBackendURL.URL)
 	assert.Empty(t, cfg.AuditIngestKey)
 	assert.Equal(t, 120*time.Second, cfg.UpstreamTimeout)
@@ -123,7 +122,6 @@ func TestLoadOverrides(t *testing.T) {
 		"PROXIE_LOG_FILE_MAX_BACKUPS":      "0",
 		"PROXIE_LOG_FILE_MAX_AGE_DAYS":     "0",
 		"PROXIE_AUDIT_ENABLED":             "true",
-		"PROXIE_CUSTOMER_ID":               " cust-9 ",
 		"PROXIE_AUDIT_BACKEND_URL":         "https://audit.example.com/ingest",
 		"PROXIE_AUDIT_INGEST_KEY":          "ingest-secret",
 	}, nil)
@@ -154,7 +152,6 @@ func TestLoadOverrides(t *testing.T) {
 		FileMaxAgeDays: 0,
 	}, cfg.Log)
 	assert.True(t, cfg.AuditEnabled)
-	assert.Equal(t, "cust-9", cfg.CustomerID)
 	assert.Equal(t, "https://audit.example.com/ingest", cfg.AuditBackendURL.String())
 	assert.Equal(t, "ingest-secret", cfg.AuditIngestKey)
 }
@@ -249,7 +246,6 @@ func TestLoadAuditEnabledRequiresIdentitySettingsTogether(t *testing.T) {
 	_, err := load(t, map[string]string{"PROXIE_AUDIT_ENABLED": "true"}, nil)
 	require.Error(t, err)
 
-	assert.Contains(t, err.Error(), "--customer-id ($PROXIE_CUSTOMER_ID): required when audit is enabled")
 	assert.Contains(t, err.Error(), "--audit-backend-url ($PROXIE_AUDIT_BACKEND_URL): required when audit is enabled")
 	assert.Contains(t, err.Error(), "PROXIE_AUDIT_INGEST_KEY: required when audit is enabled")
 }
@@ -257,14 +253,12 @@ func TestLoadAuditEnabledRequiresIdentitySettingsTogether(t *testing.T) {
 func TestLoadAuditEnabledAcceptsIdentitySettings(t *testing.T) {
 	cfg, err := load(t, map[string]string{
 		"PROXIE_AUDIT_ENABLED":     "true",
-		"PROXIE_CUSTOMER_ID":       "cust-1",
 		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
 		"PROXIE_AUDIT_INGEST_KEY":  "ingest-key",
 	}, nil)
 	require.NoError(t, err)
 
 	assert.True(t, cfg.AuditEnabled)
-	assert.Equal(t, "cust-1", cfg.CustomerID)
 	assert.Equal(t, "https://audit.example.com", cfg.AuditBackendURL.String())
 	assert.Equal(t, "ingest-key", cfg.AuditIngestKey)
 }
@@ -272,7 +266,6 @@ func TestLoadAuditEnabledAcceptsIdentitySettings(t *testing.T) {
 func TestLoadRejectsAuditIngestKeyThatIsATenantKey(t *testing.T) {
 	_, err := load(t, map[string]string{
 		"PROXIE_AUDIT_ENABLED":     "true",
-		"PROXIE_CUSTOMER_ID":       "cust-1",
 		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
 		"PROXIE_AUDIT_INGEST_KEY":  "acme-key",
 	}, nil)
@@ -285,7 +278,6 @@ func TestLoadRejectsAuditIngestKeyThatIsATenantKey(t *testing.T) {
 func TestLoadRejectsAuditIngestKeyThatIsTheAdminToken(t *testing.T) {
 	_, err := load(t, map[string]string{
 		"PROXIE_AUDIT_ENABLED":     "true",
-		"PROXIE_CUSTOMER_ID":       "cust-1",
 		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
 		"PROXIE_AUDIT_INGEST_KEY":  "admin-token",
 	}, nil)
@@ -300,7 +292,6 @@ func TestLoadAuditDisabledIgnoresMissingIdentitySettings(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.False(t, cfg.AuditEnabled)
-	assert.Empty(t, cfg.CustomerID)
 }
 
 func TestLoadInvalidURLErrorHidesPassword(t *testing.T) {

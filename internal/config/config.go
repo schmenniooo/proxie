@@ -69,14 +69,10 @@ type Config struct {
 
 	Log Log `embed:"" prefix:"log-" group:"Logging"`
 
-	// AuditEnabled turns on identity checks for the audit backend. When
-	// false, CustomerID, AuditBackendURL and AuditIngestKey may stay unset.
-	AuditEnabled bool `name:"audit-enabled" env:"PROXIE_AUDIT_ENABLED" default:"false" help:"Require customer ID, audit backend URL and ingest key."`
-
-	// CustomerID is the customer company. Every proxie tenant of this
-	// process maps to this ID as tenant_id on an audit event. A proxie
-	// tenant is one agent, not the company.
-	CustomerID string `name:"customer-id" env:"PROXIE_CUSTOMER_ID" placeholder:"ID" help:"Customer company ID written as tenant_id on audit events. Required when audit is enabled."`
+	// AuditEnabled turns on the audit backend settings. When false,
+	// AuditBackendURL and AuditIngestKey may stay unset. Tenant identity
+	// still comes from the API key lookup.
+	AuditEnabled bool `name:"audit-enabled" env:"PROXIE_AUDIT_ENABLED" default:"false" help:"Require the audit backend URL and ingest key."`
 
 	// AuditBackendURL is the ingest endpoint of the audit backend.
 	AuditBackendURL URL `name:"audit-backend-url" env:"PROXIE_AUDIT_BACKEND_URL" placeholder:"URL" help:"Audit backend base URL (http/https). Required when audit is enabled."`
@@ -172,7 +168,6 @@ func (c Config) LogValue() slog.Value {
 		slog.String("admin_addr", c.AdminAddr),
 		slog.Bool("admin_api_token_set", c.AdminAPIToken != ""),
 		slog.Bool("audit_enabled", c.AuditEnabled),
-		slog.String("customer_id", c.CustomerID),
 		slog.String("audit_backend_url", redactURL(c.AuditBackendURL.URL)),
 		slog.Bool("audit_ingest_key_set", c.AuditIngestKey != ""),
 		slog.String("upstream_timeout", c.UpstreamTimeout.String()),
@@ -347,16 +342,12 @@ func (v *validator) checkURL(name string, u URL, schemes ...string) bool {
 // enabled, and Complete reports every missing or invalid one at once. The
 // ingest key is environment only. Errors never repeat a key or a URL.
 func (v *validator) audit(c *Config) {
-	c.CustomerID = strings.TrimSpace(c.CustomerID)
 	c.AuditIngestKey = strings.TrimSpace(v.vars["PROXIE_AUDIT_INGEST_KEY"])
 	if !c.AuditEnabled {
 		if c.AuditBackendURL.URL != nil || c.AuditBackendURL.invalid {
 			v.checkURL(label("AuditBackendURL"), c.AuditBackendURL, "http", "https")
 		}
 		return
-	}
-	if c.CustomerID == "" {
-		v.fail(label("CustomerID"), "required when audit is enabled")
 	}
 	if c.AuditBackendURL.URL == nil && !c.AuditBackendURL.invalid {
 		v.fail(label("AuditBackendURL"), "required when audit is enabled")

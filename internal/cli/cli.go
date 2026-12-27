@@ -22,9 +22,8 @@ Every flag falls back to the PROXIE_* environment variable shown next to it,
 then to its default. Tenants are configured through the environment only:
 PROXIE_API_KEY_<TENANT> (comma-separated keys) and optionally
 PROXIE_UPSTREAM_URL_<TENANT>. The admin listener uses PROXIE_ADMIN_API_TOKEN,
-also environment only. It is not a tenant key. A proxie tenant is one
-agent; PROXIE_CUSTOMER_ID is the customer company. PROXIE_AUDIT_INGEST_KEY
-is environment only.`
+also environment only. It is not a tenant key. The API key resolves the
+tenant and the agent. PROXIE_AUDIT_INGEST_KEY is environment only.`
 
 // CLI is the root command. The embedded config makes every setting a flag
 // that all commands share.
