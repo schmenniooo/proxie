@@ -45,9 +45,15 @@ tasks:
       - docker compose exec proxie {{.CLI_ARGS}}
 
   run:
-    desc: Run proxie, Redis, and Ollama in the background (settings from .env.proxie, copy .env.proxie.example)
+    desc: Run proxie, Redis, Postgres, and Ollama in the background (settings from .env.proxie, copy .env.proxie.example). Audit stays off unless PROXIE_AUDIT_ENABLED=true
     cmds:
       - docker compose up --build -d proxie
+
+  seed-audit:
+    desc: Load docs/audit-seed.sql into the local Postgres so audit mode can be tested. Does not enable audit
+    cmds:
+      - docker compose up -d postgres
+      - docker compose exec -T postgres psql -U proxie -d proxie -v ON_ERROR_STOP=1 < docs/audit-seed.sql
 
   request:
     desc: >-

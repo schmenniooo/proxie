@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"log/slog"
 	"net/url"
 	"time"
@@ -9,7 +10,14 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/config"
+	"github.com/schmenniooo/proxie/internal/tenants"
 )
+
+// CallerResolver finds the tenant and identity that own a proxie key.
+// *auth.Authenticator and *tenants.Directory implement it.
+type CallerResolver interface {
+	Resolve(ctx context.Context, key string) (config.Tenant, auth.Identity, bool, error)
+}
 
 // New returns a Gin engine with middleware and all routes registered. Every
 // route requires a valid proxie key. After the key check, IdentityFrom
@@ -18,15 +26,15 @@ import (
 // answers from the cache or the resolved upstream. Request bodies above
 // maxRequestBytes are streamed through and not cached. metrics records
 // those requests; nil records nothing.
-func New(logger *slog.Logger, a *auth.Authenticator, trips RoundTripper, maxRequestBytes int64, metrics *Metrics) *gin.Engine {
-	return NewWithBuiltIns(logger, a, trips, maxRequestBytes, metrics, nil)
+func New(logger *slog.Logger, callers CallerResolver, trips RoundTripper, maxRequestBytes int64, metrics *Metrics) *gin.Engine {
+	return NewWithBuiltIns(logger, callers, trips, maxRequestBytes, metrics, nil)
 }
 
 // NewWithBuiltIns is New with the built-in provider base URLs replaced. A
 // nil map uses the defaults. Tests point the prefixes at local servers.
-func NewWithBuiltIns(logger *slog.Logger, a *auth.Authenticator, trips RoundTripper, maxRequestBytes int64, metrics *Metrics, builtIns map[string]*url.URL) *gin.Engine {
+func NewWithBuiltIns(logger *slog.Logger, callers CallerResolver, trips RoundTripper, maxRequestBytes int64, metrics *Metrics, builtIns map[string]*url.URL) *gin.Engine {
 	r := gin.New()
-	r.Use(accessLog(logger), recovery(logger), defaultCacheStatus(), requireProxieKey(a))
+	r.Use(accessLog(logger), recovery(logger), defaultCacheStatus(), requireProxieKey(callers))
 	registerRoutes(r, proxyHandler(logger, trips, maxRequestBytes, metrics, builtIns))
 	return r
 }
@@ -45,12 +53,22 @@ type AdminOptions struct {
 	RedisTimeout time.Duration
 	// Metrics is the Prometheus registry shared with the proxy.
 	Metrics *Metrics
+	// Directory is the live tenant set. Nil builds one from Config.Tenants
+	// with no persistent store, so existing read-only admin tests keep working.
+	Directory *tenants.Directory
 }
 
 // NewAdmin returns the engine for the admin listener. It uses the same
 // access log and recovery middleware as the proxy. It checks the admin
 // token instead of a proxie key.
 func NewAdmin(logger *slog.Logger, opts AdminOptions) *gin.Engine {
+	if opts.Directory == nil && opts.Config != nil {
+		dir, err := tenants.NewDirectory(context.Background(), opts.Config.Tenants, nil, opts.Config.UpstreamURL.URL)
+		if err != nil {
+			panic(err)
+		}
+		opts.Directory = dir
+	}
 	r := gin.New()
 	r.Use(accessLog(logger), recovery(logger), requireAdminToken(opts.Token))
 	registerAdminRoutes(r, logger, opts)

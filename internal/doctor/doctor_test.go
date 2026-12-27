@@ -2,6 +2,8 @@ package doctor_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/doctor"
 	"github.com/stretchr/testify/assert"
@@ -202,4 +206,70 @@ func TestWriteJSON(t *testing.T) {
 	var got []map[string]string
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &got))
 	assert.Equal(t, []map[string]string{{"check": "config", "status": "pass"}}, got)
+}
+
+func TestRunChecksTheTenantStore(t *testing.T) {
+	raw := os.Getenv("PROXIE_TEST_TENANT_STORE_URL")
+	if raw == "" {
+		t.Skip("PROXIE_TEST_TENANT_STORE_URL not set")
+	}
+
+	mr := miniredis.RunT(t)
+	upstream := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(upstream.Close)
+	cfg := newConfig(t, mr.Addr(), upstream.URL)
+	cfg.AuditEnabled = true
+	cfg.Tenants = map[string]config.Tenant{}
+	cfg.TenantStoreURL = config.URL{URL: mustURL(t, raw)}
+
+	db, err := sql.Open("pgx", raw)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `SELECT pg_advisory_lock(8742301)`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(t.Context(), `SELECT pg_advisory_unlock(8742301)`)
+		_ = db.Close()
+	})
+	_, err = db.ExecContext(t.Context(), `
+		CREATE TABLE IF NOT EXISTS caller_apps (
+			organisation_id TEXT NOT NULL,
+			caller_app_id TEXT NOT NULL,
+			key_hash BYTEA NOT NULL UNIQUE,
+			upstream_url TEXT NOT NULL DEFAULT '',
+			revoked BOOLEAN NOT NULL DEFAULT false
+		)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `DELETE FROM caller_apps`)
+	require.NoError(t, err)
+	sum := sha256.Sum256([]byte("stored-secret"))
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO caller_apps (organisation_id, caller_app_id, key_hash, upstream_url, revoked)
+		VALUES ($1, $2, $3, $4, false)`, "org-1", "app-1", sum[:], upstream.URL)
+	require.NoError(t, err)
+
+	results := doctor.Run(t.Context(), cfg, nil)
+	got := byCheck(results)
+
+	assert.False(t, doctor.Failed(results))
+	assert.Equal(t, "1 tenant(s)", got["config"].Detail)
+	assert.Equal(t, doctor.Pass, got["tenant store"].Status)
+	assert.Contains(t, got["tenant store"].Detail, "1 stored caller")
+	assert.NotContains(t, got["tenant store"].Detail, "stored-secret")
+	assert.NotContains(t, got["tenant store"].Detail, "proxie:proxie")
+}
+
+func TestRunSkipsTheTenantStoreWhenAuditIsOff(t *testing.T) {
+	raw := os.Getenv("PROXIE_TEST_TENANT_STORE_URL")
+	if raw == "" {
+		t.Skip("PROXIE_TEST_TENANT_STORE_URL not set")
+	}
+	mr := miniredis.RunT(t)
+	upstream := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(upstream.Close)
+	cfg := newConfig(t, mr.Addr(), upstream.URL)
+	cfg.TenantStoreURL = config.URL{URL: mustURL(t, raw)}
+
+	results := doctor.Run(t.Context(), cfg, nil)
+	_, ok := byCheck(results)["tenant store"]
+	assert.False(t, ok)
 }

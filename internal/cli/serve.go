@@ -15,6 +15,7 @@ import (
 	"github.com/schmenniooo/proxie/internal/logging"
 	"github.com/schmenniooo/proxie/internal/proxy"
 	"github.com/schmenniooo/proxie/internal/server"
+	"github.com/schmenniooo/proxie/internal/tenants"
 )
 
 // ServeCmd runs the proxy until ctx is cancelled.
@@ -26,7 +27,16 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
 
-	authenticator, err := auth.New(cfg.Tenants)
+	var store tenants.Store
+	if cfg.AuditEnabled {
+		pg, err := tenants.OpenPostgres(ctx, cfg.TenantStoreURL.String())
+		if err != nil {
+			return fmt.Errorf("invalid configuration:\n%w", err)
+		}
+		defer func() { _ = pg.Close() }()
+		store = pg
+	}
+	directory, err := tenants.NewDirectory(ctx, cfg.Tenants, store, cfg.UpstreamURL.URL)
 	if err != nil {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
@@ -102,13 +112,14 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 	metrics := server.NewMetrics()
 	if err := server.RunAll(ctx, []server.Endpoint{
-		{Listener: proxyLn, Handler: server.New(logger, authenticator, trips, cfg.MaxRequestBytes, metrics)},
+		{Listener: proxyLn, Handler: server.New(logger, directory, trips, cfg.MaxRequestBytes, metrics)},
 		{Listener: adminLn, Handler: server.NewAdmin(logger, server.AdminOptions{
 			Config:       cfg,
 			Token:        adminToken,
 			Pinger:       pinger,
 			RedisTimeout: cfg.RedisTimeout,
 			Metrics:      metrics,
+			Directory:    directory,
 		})},
 	}, logger, cfg.ShutdownTimeout); err != nil {
 		logger.Error("server stopped with error", slog.Any("error", err))

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-proxie is a standalone, provider-agnostic reverse proxy (Go + Gin) that caches LLM API responses in Redis. The cache is on by default (`PROXIE_CACHE_ENABLED`); with it off, proxie runs without Redis and every proxied response is `BYPASS`. `docs/design.md` is the source of truth for all design decisions (cache key format, tenancy, streaming, coalescing, timeouts, env vars, milestones). Read it before building anything. Currently config, logging, graceful shutdown, the Redis cache (`internal/cache`), proxie key auth (`internal/auth`, enforced on every route by `requireProxieKey`), caller identity resolved from the API key, the Kong CLI (`serve`, `doctor`, `config`, `version`), the proxy core (`internal/proxy`; `/v1/upstream/`, `/v1/openai/`, `/v1/anthropic/` and `/v1/gemini/` are forwarded after the prefix is stripped), the admin listener and streaming exist.
+proxie is a standalone, provider-agnostic reverse proxy (Go + Gin) that caches LLM API responses in Redis. The cache is on by default (`PROXIE_CACHE_ENABLED`); with it off, proxie runs without Redis and every proxied response is `BYPASS`. `docs/design.md` is the source of truth for all design decisions (cache key format, tenancy, streaming, coalescing, timeouts, env vars, milestones). Read it before building anything. Currently config, logging, graceful shutdown, the Redis cache (`internal/cache`), proxie key auth (`internal/auth`, enforced on every route by `requireProxieKey`), caller identity resolved from the API key, the Kong CLI (`serve`, `doctor`, `config`, `version`), the proxy core (`internal/proxy`; `/v1/upstream/`, `/v1/openai/`, `/v1/anthropic/` and `/v1/gemini/` are forwarded after the prefix is stripped), the admin listener, streaming, environment tenants, and a read-only Postgres caller directory used when audit is enabled (`internal/tenants`, `PROXIE_TENANT_STORE_URL`) exist.
 
 ## Commands
 
@@ -13,7 +13,8 @@ Use [Task](https://taskfile.dev) (`Taskfile.yml`) instead of calling the Go tool
 ```
 task                                          # list tasks
 task build                                    # proxie Docker image
-task run                                      # proxie + Redis + Ollama via compose in the background, settings from .env.proxie
+task run                                      # proxie + Redis + Postgres + Ollama via compose in the background, settings from .env.proxie. Audit stays off by default
+task seed-audit                               # load docs/audit-seed.sql into the local Postgres for audit-mode testing
 task cli -- proxie doctor                     # any command inside the running proxie container (task run first)
 task request                                  # test request through the running proxie, from the TEST_* values in .env.test
 task down                                     # stop the compose containers

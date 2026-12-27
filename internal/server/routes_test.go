@@ -77,7 +77,7 @@ func TestProviderPrefixIsProxied(t *testing.T) {
 
 func TestProxyPortDoesNotServeAdminEndpoints(t *testing.T) {
 	engine := newServer(t, slog.New(slog.DiscardHandler))
-	for _, path := range []string{"/healthz", "/readyz", "/metrics", "/config", "/tenants"} {
+	for _, path := range []string{"/healthz", "/readyz", "/metrics", "/config", "/tenants", "/admin/tenants"} {
 		t.Run(path+" without key", func(t *testing.T) {
 			w := httptest.NewRecorder()
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)

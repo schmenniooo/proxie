@@ -22,7 +22,9 @@ caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstre
   `/v1/openai`, `/v1/anthropic` or `/v1/gemini`, or send every request to
   one custom upstream base URL set by env var.
 - Standalone microservice. It is not a Gin middleware library.
-- Redis is the only store, and only when the cache is enabled.
+- Redis is the cache store, and only when the cache is enabled. When audit
+  is enabled, callers come from a dedicated Postgres database
+  (`PROXIE_TENANT_STORE_URL`) that Ephor writes. Proxie only reads it.
 
 ## Request flow
 
@@ -119,30 +121,48 @@ caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstre
 ## Tenancy and auth
 
 - Multi-tenant. Isolation is by key prefix inside the shared Redis.
-- One env var per tenant: `PROXIE_API_KEY_<TENANT>=<key>`. The suffix is the
-  tenant name, lowercased.
+- When audit is off, one env var per tenant: `PROXIE_API_KEY_<TENANT>=<key>`.
+  The suffix is the tenant name, lowercased.
   - Suffix may only contain letters, digits, `-` and `_`.
   - A value may hold several comma-separated keys to allow key rotation.
   - Startup fails if no tenant exists or if two tenants share a key.
   - Keys are compared in constant time and are never logged.
-- Key lookup: at startup every key is hashed with SHA-256 into a map from
-  hash to tenant. A request hashes its `X-Proxie-Key` once and looks the hash
-  up, so the cost does not grow with the number of keys and the raw key is
-  never compared. A missing, unknown or repeated `X-Proxie-Key` gets `401`.
-  Building the map also catches keys shared between tenants.
+- When audit is off, key lookup hashes every env key with SHA-256 into a
+  map from hash to tenant at startup. A request hashes its `X-Proxie-Key`
+  once and looks the hash up, so the cost does not grow with the number of
+  keys and the raw key is never compared. A missing, unknown or repeated
+  `X-Proxie-Key` gets `401`. Building the map also catches keys shared
+  between tenants.
+- When `PROXIE_AUDIT_ENABLED=true`, proxie ignores `PROXIE_API_KEY_<TENANT>`
+  and reads callers from Postgres. `PROXIE_TENANT_STORE_URL` is required.
+  Startup pings the database and fails if it is unreachable. An empty
+  database is allowed; every caller then gets `401` until Ephor inserts
+  rows. Each request hashes `X-Proxie-Key` and `SELECT`s that hash. A
+  missing, unknown or revoked row gets `401`. A store timeout or outage
+  gets `503` and does not fall back to a cached caller list. The lookup
+  uses a 200ms budget. Proxie never `CREATE`s, `INSERT`s, `UPDATE`s or
+  `DELETE`s in that database.
+- Ephor owns the schema. Proxie expects a table or view it can `SELECT`
+  with `organisation_id`, `caller_app_id`, `key_hash` (SHA-256 of the
+  proxie key), optional `upstream_url`, and a `revoked` flag (or revoked
+  rows omitted). Tests create this schema. Production migrations stay in
+  Ephor. For local audit-mode testing, `docs/audit-seed.sql` fills the
+  compose Postgres (`task seed-audit`). `PROXIE_AUDIT_ENABLED` stays
+  `false` until it is set in `.env.proxie`.
 - Every route on the proxy port needs a key, unknown paths included, so
   callers without a key learn nothing about the routes. `/healthz`,
   `/readyz`, `/metrics`, `/config` and `/tenants` live on the admin port.
   They need `X-Proxie-Admin-Token`, not a tenant key. Unknown paths there
-  need the token too.
+  need the token too. The admin listener is read-only.
 - `PROXIE_ADMIN_API_TOKEN` is that token. It is environment only, like
-  tenant keys, and it sits above the tenants: one token reads every
-  tenant (config, the tenant list, metrics). It is not itself a tenant.
-  Startup fails if it is missing or if it equals a tenant key. A request
-  hashes it once and compares the hash, so the raw token is never compared
-  and never logged.
-- Keys are only ever read from the environment. There is no flag and no
-  global key: every caller authenticates as a tenant.
+  tenant keys, and it sits above the tenants: one token authorizes every
+  admin endpoint (config, the tenant list, metrics). It is not itself a
+  tenant. Startup fails if it is missing or if it equals a tenant key. A
+  request hashes it once and compares the hash, so the raw token is never
+  compared and never logged.
+- Environment keys are read from `PROXIE_API_KEY_<TENANT>` when audit is
+  off. There is no flag and no global key: every caller authenticates as a
+  tenant.
 - Optional custom upstream per tenant: `PROXIE_UPSTREAM_URL_<TENANT>=<url>`,
   same suffix rules as the keys. Without it the tenant uses
   `PROXIE_UPSTREAM_URL` when that is set. Without either, provider prefixes
@@ -154,44 +174,42 @@ caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstre
   - URLs must be absolute `http` or `https`. They are set by the operator, not
     by callers, so private addresses (for example a self-hosted model at
     `http://10.0.0.5`) are allowed.
-- The tenant list is read once at startup. Adding a tenant or changing its
-  upstream URL needs a restart.
+- Environment tenants are read once at startup. Changing an environment
+  tenant or its upstream URL still needs a restart. When audit is on, a
+  new, rotated or revoked store caller takes effect on the next request.
 - Known trade-off: tenants share the capacity of one instance, so a busy
   tenant can slow the others (noisy neighbor). Per-tenant rate limiting is not
   part of v1.
 
 ### Identity for audit events
 
-A proxie tenant is one caller, and one caller is one agent. The proxie key
-is that identity: it is checked in constant time and cannot be chosen or
-overridden by the caller. There is no extra identity header.
+A proxie key is the caller identity: it is checked as a hash and cannot be
+chosen or overridden by the caller. There is no extra identity header.
 
-The tenant is resolved from the agent's API key. proxie hashes
-`X-Proxie-Key`, looks up the tenant that owns it, and uses that tenant
-for both IDs. There is no customer-id setting and no identity header.
-A new caller is a new key (environment, or later the admin listener),
-not a change to the process environment.
+The caller is resolved from the API key. proxie hashes `X-Proxie-Key` and
+looks up the owner. There is no customer-id setting and no identity header.
+A new caller is a new key (environment, or a row Ephor inserts), not a
+change to the process environment.
 
-| Event field | Source |
-| --- | --- |
-| `tenant_id` | the tenant resolved from the API key |
-| `agent_id` | the same caller: one key is one agent |
+| Event field | Audit off | Audit on |
+| --- | --- | --- |
+| `tenant_id` | the env tenant name | `organisation_id` |
+| `agent_id` | the same env tenant name | `caller_app_id` |
 
-`internal/auth` resolves both from the key. The request path does not:
-`/v1/upstream`, `/v1/openai`, `/v1/anthropic` and `/v1/gemini` map to the
-same identity. A missing, unknown or revoked key yields no identity, so an
-audit event cannot be attributed to another agent.
+`internal/auth` and the tenant directory resolve both from the key. The
+request path does not: `/v1/upstream`, `/v1/openai`, `/v1/anthropic` and
+`/v1/gemini` map to the same identity. A missing, unknown or revoked key
+yields no identity, so an audit event cannot be attributed to another
+agent.
 
-The same lookup applies to tenants from `PROXIE_API_KEY_<TENANT>` and to
-tenants created, rotated or revoked at runtime through the admin listener.
-`auth.Authenticator.Replace` rebuilds the key index so those changes take
-effect without a restart. Several keys on one tenant (rotation) still
-resolve to the same tenant and agent.
+When audit is off, several keys on one env tenant (rotation) still resolve
+to the same tenant and agent. When audit is on, each store row is one
+caller app.
 
 When `PROXIE_AUDIT_ENABLED` is true, startup requires
-`PROXIE_AUDIT_BACKEND_URL` and `PROXIE_AUDIT_INGEST_KEY`, and reports every
-missing or invalid value together. The ingest key is environment only and
-is never logged.
+`PROXIE_AUDIT_BACKEND_URL`, `PROXIE_AUDIT_INGEST_KEY` and
+`PROXIE_TENANT_STORE_URL`, and reports every missing or invalid value
+together. The ingest key is environment only and is never logged.
 
 ## Cache key
 
@@ -303,7 +321,7 @@ show up in the process list.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `PROXIE_API_KEY_<TENANT>` | Proxie key(s) of a tenant | at least one required |
+| `PROXIE_API_KEY_<TENANT>` | Proxie key(s) of a tenant. Ignored when audit is enabled | at least one required when audit is off |
 | `PROXIE_UPSTREAM_URL_<TENANT>` | Custom upstream base URL (`http`/`https`) that overrides the built-in provider hosts for that tenant. The caller's path after the proxy prefix is appended (see [Proxying](#proxying)) | `PROXIE_UPSTREAM_URL` |
 | `PROXIE_UPSTREAM_URL` | Default custom upstream for tenants without their own (same form). Optional: without it, `/v1/openai`, `/v1/anthropic` and `/v1/gemini` use the built-in hosts | empty |
 | `PROXIE_CACHE_ENABLED` | Store complete responses in Redis. When `false`, proxie runs without Redis and every proxied response is `BYPASS` | `true` |
@@ -316,7 +334,8 @@ show up in the process list.
 | `PROXIE_MAX_ENTRY_BYTES` | Max stored response. Ignored when the cache is disabled | `10485760` |
 | `PROXIE_ADDR` | Proxy listen address | `:8080` |
 | `PROXIE_ADMIN_API_TOKEN` | Admin listener token, sent as `X-Proxie-Admin-Token`. Not a tenant key: it authorizes every admin endpoint. Env only | required |
-| `PROXIE_ADMIN_ADDR` | Admin listen address. Read-only; do not expose it publicly | `:9090` |
+| `PROXIE_ADMIN_ADDR` | Admin listen address. Do not expose it publicly | `:9090` |
+| `PROXIE_TENANT_STORE_URL` | Postgres URL of the read-only caller directory, including username and password (`postgres://user:password@host:5432/db`). URL-encode special characters in the password. Unused when audit is off | required when audit is enabled |
 | `PROXIE_UPSTREAM_TIMEOUT` | Upstream, non-streaming, total | `120s` |
 | `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` | Upstream, streaming, time to first piece | `30s` |
 | `PROXIE_STREAM_IDLE_TIMEOUT` | Upstream, streaming, max silence between pieces | `30s` |
@@ -328,7 +347,7 @@ show up in the process list.
 | `PROXIE_LOG_FILE_MAX_MB` | Rotate the log file at this size | `100` |
 | `PROXIE_LOG_FILE_MAX_BACKUPS` | Rotated log files to keep (`0` keeps all) | `5` |
 | `PROXIE_LOG_FILE_MAX_AGE_DAYS` | Delete rotated log files older than this (`0` keeps them) | `14` |
-| `PROXIE_AUDIT_ENABLED` | Require the audit backend URL and ingest key | `false` |
+| `PROXIE_AUDIT_ENABLED` | Require the audit backend URL, ingest key and tenant store URL. Callers then come from Postgres. Local `task run` leaves this off | `false` |
 | `PROXIE_AUDIT_BACKEND_URL` | Audit backend base URL (`http`/`https`) | required when audit is enabled |
 | `PROXIE_AUDIT_INGEST_KEY` | Credential for the audit backend. Env only | required when audit is enabled |
 
@@ -369,8 +388,8 @@ once. One listener dying stops the other as well.
   itself, for VMs where an agent (for example the CloudWatch agent) tails it.
   Rotation renames the file, which tailing agents handle reliably.
 - The admin listener (`PROXIE_ADMIN_ADDR`, default `:9090`) is a second
-  port, never the proxy port. It is read-only. Every request, including an
-  unknown path, needs `X-Proxie-Admin-Token`
+  port, never the proxy port. The listener is read-only.
+  Every request, including an unknown path, needs `X-Proxie-Admin-Token`
   (`PROXIE_ADMIN_API_TOKEN`). A tenant key does not work there, and the
   admin token does not work on the proxy port. The header is removed
   before the handler runs and is never logged or returned. Do not publish
@@ -387,10 +406,10 @@ once. One listener dying stops the other as well.
 | `GET /readyz` | Readiness. When the cache is disabled, `200` `{"status":"ok","redis":"disabled"}` and Redis is not pinged. When it is enabled, pings Redis within `PROXIE_REDIS_TIMEOUT`. `200` `{"status":"ok","redis":"up"}` when Redis answers, and `200` `{"status":"degraded","redis":"down"}` when it does not. proxie fails open, so a Redis outage must not take every replica out of the load balancer. A failed ping is logged as a warning without the error text, which can repeat the Redis URL. |
 | `GET /metrics` | Prometheus text, scrapable by Grafana or CloudWatch. Counters `proxie_cache_hits_total`, `proxie_cache_misses_total`, `proxie_cache_bypasses_total` and `proxie_errors_total`, plus histogram `proxie_request_duration_seconds`, each with a `tenant` label. When the cache is disabled, every proxied request counts as a bypass. `proxie_errors_total` counts requests proxie failed itself (it could not read, forward or write the response), not an upstream HTTP status that was forwarded. Go runtime and process metrics are on the same scrape. Many tenants inflate the `tenant` label. |
 | `GET /config` | The resolved config as JSON, secrets masked. The same document as `proxie config --json` (`Config.WriteMaskedJSON`, built from `Config.LogValue`). |
-| `GET /tenants` | One object per tenant, sorted by name: `name`, `keys` (the count) and `upstream_url` (password and query removed via `config.RedactURL`). Never the keys or their hashes. |
+| `GET /tenants` | One object per caller, sorted by name: `name`, `keys` (the count) and `upstream_url` (password and query removed via `config.RedactURL`). Audit off lists env tenants. Audit on lists current store callers (`name` is `caller_app_id`). Never the keys or their hashes. |
 
-Write endpoints (cache purge, config reload, log level) are out of scope.
-They would need an audit log.
+Admin write endpoints (tenant create/rotate/revoke, cache purge, config
+reload, log level) are out of scope. Tenant writes belong to Ephor.
 
 ## Package layout
 
@@ -408,6 +427,7 @@ internal/cache/    Cache interface and Redis implementation, hit/miss flow, coal
 internal/proxy/    reverse proxy to the tenant's upstream
 internal/auth/     proxie key check, admin token check, tenant lookup and
                    identity mapping (`tenant_id`, `agent_id`)
+internal/tenants/  read-only Postgres caller store and the env or store directory
 ```
 
 Handlers are the starting point of business logic. `server.go` only builds the
@@ -417,7 +437,9 @@ exactly one `_test.go` next to it.
 ## Delivery
 
 - Multi-stage Dockerfile. Docker Compose (`compose.yaml`) runs tests, lint and a
-  local proxie with Redis and Ollama, so development needs only Docker and Task.
+  local proxie with Redis, Postgres and Ollama, so development needs only Docker and Task.
+  Audit stays off by default. `docs/audit-seed.sql` fills the local Postgres
+  for audit-mode testing (`task seed-audit`).
   Ollama is
   the local stand-in for a hosted provider: it is not published on
   the host, and callers reach it only through proxie (`/v1/upstream/...`), the
@@ -458,7 +480,5 @@ milestone is done in the pull request that is linked or currently open.
 - Per-tenant rate limiting (noisy neighbor).
 - Redis lock to coalesce across replicas.
 - Opt-in to finish abandoned streams.
-- Changing tenants or their upstream URLs without a restart (management API,
-  audit log of changes).
 - Admin write endpoints (cache purge, runtime config reload, log level)
   and an audit log of those calls.

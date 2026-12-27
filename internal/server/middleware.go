@@ -91,10 +91,11 @@ func defaultCacheStatus() gin.HandlerFunc {
 }
 
 // requireProxieKey resolves the tenant from the X-Proxie-Key header and
-// answers 401 if the key is missing, unknown or sent more than once. The
-// header is removed in every case, so it is never forwarded upstream.
+// answers 401 if the key is missing, unknown or sent more than once. A
+// store failure answers 503 and does not fall back to a cached caller.
+// The header is removed in every case, so it is never forwarded upstream.
 // Provider keys (Authorization, x-api-key) are left untouched.
-func requireProxieKey(a *auth.Authenticator) gin.HandlerFunc {
+func requireProxieKey(callers CallerResolver) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		keys := c.Request.Header.Values(auth.Header)
 		c.Request.Header.Del(auth.Header)
@@ -106,12 +107,11 @@ func requireProxieKey(a *auth.Authenticator) gin.HandlerFunc {
 			unauthorized(c)
 			return
 		}
-		t, ok := a.Lookup(keys[0])
-		if !ok {
-			unauthorized(c)
+		t, id, ok, err := callers.Resolve(c.Request.Context(), keys[0])
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "tenant store unavailable"})
 			return
 		}
-		id, ok := a.Identity(keys[0])
 		if !ok {
 			unauthorized(c)
 			return

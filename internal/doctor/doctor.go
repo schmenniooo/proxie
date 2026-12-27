@@ -21,6 +21,7 @@ import (
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/logging"
+	"github.com/schmenniooo/proxie/internal/tenants"
 )
 
 // upstreamTimeout bounds each upstream check (DNS, TLS and HTTP together).
@@ -59,13 +60,59 @@ func Run(ctx context.Context, cfg config.Config, loadErr error) []Result {
 	if cfg.Log.File != "" {
 		results = append(results, checkLogFile(cfg.Log))
 	}
+	stored, storeResult := checkTenantStore(ctx, cfg)
+	if storeResult != nil {
+		results = append(results, *storeResult)
+	}
 	if cfg.CacheEnabled {
 		results = append(results, checkRedis(ctx, cfg)...)
 	}
-	for _, u := range upstreams(cfg.Tenants) {
+	merged := maps.Clone(cfg.Tenants)
+	if merged == nil {
+		merged = map[string]config.Tenant{}
+	}
+	for _, t := range stored {
+		merged[t.Name] = t
+	}
+	results[0].Detail = fmt.Sprintf("%d tenant(s)", len(merged))
+	for _, u := range upstreams(merged) {
 		results = append(results, checkUpstream(ctx, u))
 	}
 	return results
+}
+
+func checkTenantStore(ctx context.Context, cfg config.Config) ([]config.Tenant, *Result) {
+	if !cfg.AuditEnabled || cfg.TenantStoreURL.URL == nil {
+		return nil, nil
+	}
+	safe := config.RedactURL(cfg.TenantStoreURL.URL)
+	r := Result{Check: "tenant store", Status: Pass, Detail: safe}
+	store, err := tenants.OpenPostgres(ctx, cfg.TenantStoreURL.String())
+	if err != nil {
+		r.Status, r.Detail = Fail, "cannot open tenant store"
+		return nil, &r
+	}
+	defer func() { _ = store.Close() }()
+	recs, err := store.List(ctx)
+	if err != nil {
+		r.Status, r.Detail = Fail, "cannot read tenant store"
+		return nil, &r
+	}
+	out := make([]config.Tenant, 0, len(recs))
+	for _, rec := range recs {
+		var u *url.URL
+		if rec.UpstreamURL != "" {
+			parsed, err := url.Parse(rec.UpstreamURL)
+			if err != nil {
+				r.Status, r.Detail = Fail, "stored tenant has an invalid upstream URL"
+				return nil, &r
+			}
+			u = parsed
+		}
+		out = append(out, config.Tenant{Name: rec.CallerAppID, UpstreamURL: u})
+	}
+	r.Detail = fmt.Sprintf("%s (%d stored caller(s))", safe, len(out))
+	return out, &r
 }
 
 // Failed reports whether any check failed.

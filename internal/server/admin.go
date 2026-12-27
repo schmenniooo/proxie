@@ -3,13 +3,12 @@ package server
 import (
 	"context"
 	"log/slog"
-	"maps"
 	"net/http"
-	"slices"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/config"
+	"github.com/schmenniooo/proxie/internal/tenants"
 )
 
 // Pinger checks that Redis is reachable. *cache.Redis implements it.
@@ -62,16 +61,19 @@ type tenantView struct {
 	UpstreamURL string `json:"upstream_url"`
 }
 
-func tenantsHandler(cfg *config.Config) gin.HandlerFunc {
+func tenantsHandler(dir *tenants.Directory) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		names := slices.Sorted(maps.Keys(cfg.Tenants))
-		out := make([]tenantView, 0, len(names))
-		for _, name := range names {
-			t := cfg.Tenants[name]
+		listed, err := dir.List(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tenant store unavailable"})
+			return
+		}
+		out := make([]tenantView, 0, len(listed))
+		for _, t := range listed {
 			out = append(out, tenantView{
-				Name:        name,
-				Keys:        len(t.Keys),
-				UpstreamURL: config.RedactURL(t.UpstreamURL),
+				Name:        t.Name,
+				Keys:        t.Keys,
+				UpstreamURL: t.UpstreamURL,
 			})
 		}
 		c.JSON(http.StatusOK, out)

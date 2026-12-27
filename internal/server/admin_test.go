@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,15 +12,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
+	"github.com/schmenniooo/proxie/internal/proxy"
 	"github.com/schmenniooo/proxie/internal/server"
+	"github.com/schmenniooo/proxie/internal/tenants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -328,4 +333,147 @@ func TestAdminConfigAndTenantsHideSecrets(t *testing.T) {
 			assert.NotContains(t, body, secret, path)
 		}
 	}
+}
+
+func lockAdminTenantStore(t *testing.T, raw string) {
+	t.Helper()
+	db, err := sql.Open("pgx", raw)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `SELECT pg_advisory_lock(8742301)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `
+		CREATE TABLE IF NOT EXISTS caller_apps (
+			organisation_id TEXT NOT NULL,
+			caller_app_id TEXT NOT NULL,
+			key_hash BYTEA NOT NULL UNIQUE,
+			upstream_url TEXT NOT NULL DEFAULT '',
+			revoked BOOLEAN NOT NULL DEFAULT false
+		)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `DELETE FROM caller_apps`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(t.Context(), `SELECT pg_advisory_unlock(8742301)`)
+		_ = db.Close()
+	})
+}
+
+func newAdminWithStore(t *testing.T, logger *slog.Logger) (*gin.Engine, *tenants.Directory, *gin.Engine) {
+	t.Helper()
+	if logger == nil {
+		logger = discard()
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+	u, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+
+	cfg := adminConfig(t)
+	for name, tenant := range cfg.Tenants {
+		tenant.UpstreamURL = u
+		cfg.Tenants[name] = tenant
+	}
+	raw := os.Getenv("PROXIE_TEST_TENANT_STORE_URL")
+	if raw == "" {
+		t.Skip("PROXIE_TEST_TENANT_STORE_URL not set")
+	}
+	lockAdminTenantStore(t, raw)
+	store, err := tenants.OpenPostgres(t.Context(), raw)
+	require.NoError(t, err)
+	dir, err := tenants.NewDirectory(t.Context(), nil, store, u)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dir.Close() })
+	token, err := auth.NewAdminToken(cfg.AdminAPIToken)
+	require.NoError(t, err)
+	cfg.AuditEnabled = true
+	admin := server.NewAdmin(logger, server.AdminOptions{
+		Config:       cfg,
+		Token:        token,
+		Pinger:       pingFunc(func(context.Context) error { return nil }),
+		RedisTimeout: time.Second,
+		Metrics:      server.NewMetrics(),
+		Directory:    dir,
+	})
+	trips := cache.NewLayer(logger, newMemCache(), proxy.New(proxy.Options{Timeout: time.Second}), cache.LayerOptions{
+		TTL:           time.Hour,
+		MaxEntryBytes: defaultMaxEntryBytes,
+		KeyHeaders:    config.DefaultKeyHeaders,
+	})
+	return admin, dir, server.New(logger, dir, trips, 10, server.NewMetrics())
+}
+
+func adminJSON(t *testing.T, engine *gin.Engine, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	var rdr *strings.Reader
+	if body != "" {
+		rdr = strings.NewReader(body)
+	} else {
+		rdr = strings.NewReader("")
+	}
+	req := httptest.NewRequestWithContext(t.Context(), method, target, rdr)
+	req.Header.Set(auth.AdminHeader, adminToken)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	engine.ServeHTTP(w, req)
+	return w
+}
+
+func TestAdminWritePathsAreGone(t *testing.T) {
+	engine := newAdmin(t, nil, nil, nil, 0)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/admin/tenants"},
+		{http.MethodGet, "/admin/tenants"},
+		{http.MethodDelete, "/admin/tenants/beta"},
+		{http.MethodPost, "/admin/tenants/beta/rotate-key"},
+	} {
+		w := adminJSON(t, engine, tc.method, tc.path, `{"name":"beta"}`)
+		assert.Equal(t, http.StatusNotFound, w.Code, tc.method+" "+tc.path)
+	}
+}
+
+func TestAuditModeAuthenticatesStoreCallersAndRejectsEnvKeys(t *testing.T) {
+	logger, buf := bufferLogger()
+	admin, _, proxy := newAdminWithStore(t, logger)
+	raw := os.Getenv("PROXIE_TEST_TENANT_STORE_URL")
+	db, err := sql.Open("pgx", raw)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	apiKey := "store-secret-key"
+	sum := sha256.Sum256([]byte(apiKey))
+	_, err = db.ExecContext(t.Context(), `
+		INSERT INTO caller_apps (organisation_id, caller_app_id, key_hash, upstream_url, revoked)
+		VALUES ($1, $2, $3, $4, false)`, "org-1", "app-1", sum[:], "")
+	require.NoError(t, err)
+
+	listed := adminGet(t, admin, "/tenants")
+	require.Equal(t, http.StatusOK, listed.Code)
+	assert.Contains(t, listed.Body.String(), `"name":"app-1"`)
+	assert.NotContains(t, listed.Body.String(), apiKey)
+	assert.NotContains(t, listed.Body.String(), hex.EncodeToString(sum[:]))
+	assert.NotContains(t, buf.String(), apiKey)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	req.Header.Set(auth.Header, apiKey)
+	proxy.ServeHTTP(w, req)
+	assert.NotEqual(t, http.StatusUnauthorized, w.Code)
+
+	envKey := httptest.NewRecorder()
+	envReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	envReq.Header.Set(auth.Header, "keysecret1")
+	proxy.ServeHTTP(envKey, envReq)
+	assert.Equal(t, http.StatusUnauthorized, envKey.Code)
+
+	_, err = db.ExecContext(t.Context(), `UPDATE caller_apps SET revoked = true WHERE caller_app_id = $1`, "app-1")
+	require.NoError(t, err)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/upstream/v1/x", nil)
+	req.Header.Set(auth.Header, apiKey)
+	proxy.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
 }

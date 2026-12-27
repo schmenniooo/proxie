@@ -80,6 +80,7 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, ":8080", cfg.Addr)
 	assert.Equal(t, ":9090", cfg.AdminAddr)
 	assert.Equal(t, "admin-token", cfg.AdminAPIToken)
+	assert.Nil(t, cfg.TenantStoreURL.URL)
 	assert.False(t, cfg.AuditEnabled)
 	assert.Nil(t, cfg.AuditBackendURL.URL)
 	assert.Empty(t, cfg.AuditIngestKey)
@@ -110,6 +111,7 @@ func TestLoadOverrides(t *testing.T) {
 		"PROXIE_MAX_ENTRY_BYTES":           "4096",
 		"PROXIE_ADDR":                      "127.0.0.1:8081",
 		"PROXIE_ADMIN_ADDR":                ":9091",
+		"PROXIE_TENANT_STORE_URL":          "postgres://proxie:storesecret@db:5432/proxie",
 		"PROXIE_UPSTREAM_TIMEOUT":          "1m",
 		"PROXIE_STREAM_FIRST_BYTE_TIMEOUT": "10s",
 		"PROXIE_STREAM_IDLE_TIMEOUT":       "5s",
@@ -127,7 +129,8 @@ func TestLoadOverrides(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 
-	assert.Equal(t, "http://upstream:8000/v1", cfg.Tenants["acme"].UpstreamURL.String())
+	assert.Empty(t, cfg.Tenants)
+	assert.Equal(t, "http://upstream:8000/v1", cfg.UpstreamURL.String())
 	assert.Equal(t, "rediss://cache:6380/2", cfg.RedisURL.String())
 	assert.Equal(t, "hunter2", cfg.RedisPassword)
 	assert.True(t, cfg.CacheEnabled)
@@ -138,6 +141,7 @@ func TestLoadOverrides(t *testing.T) {
 	assert.Equal(t, int64(4096), cfg.MaxEntryBytes)
 	assert.Equal(t, "127.0.0.1:8081", cfg.Addr)
 	assert.Equal(t, ":9091", cfg.AdminAddr)
+	assert.Equal(t, "postgres://proxie:storesecret@db:5432/proxie", cfg.TenantStoreURL.String())
 	assert.Equal(t, time.Minute, cfg.UpstreamTimeout)
 	assert.Equal(t, 10*time.Second, cfg.StreamFirstByteTimeout)
 	assert.Equal(t, 5*time.Second, cfg.StreamIdleTimeout)
@@ -248,6 +252,7 @@ func TestLoadAuditEnabledRequiresIdentitySettingsTogether(t *testing.T) {
 
 	assert.Contains(t, err.Error(), "--audit-backend-url ($PROXIE_AUDIT_BACKEND_URL): required when audit is enabled")
 	assert.Contains(t, err.Error(), "PROXIE_AUDIT_INGEST_KEY: required when audit is enabled")
+	assert.Contains(t, err.Error(), "--tenant-store-url ($PROXIE_TENANT_STORE_URL): required when audit is enabled")
 }
 
 func TestLoadAuditEnabledAcceptsIdentitySettings(t *testing.T) {
@@ -255,24 +260,38 @@ func TestLoadAuditEnabledAcceptsIdentitySettings(t *testing.T) {
 		"PROXIE_AUDIT_ENABLED":     "true",
 		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
 		"PROXIE_AUDIT_INGEST_KEY":  "ingest-key",
+		"PROXIE_TENANT_STORE_URL":  "postgres://proxie:storesecret@db:5432/proxie",
 	}, nil)
 	require.NoError(t, err)
 
 	assert.True(t, cfg.AuditEnabled)
 	assert.Equal(t, "https://audit.example.com", cfg.AuditBackendURL.String())
 	assert.Equal(t, "ingest-key", cfg.AuditIngestKey)
+	assert.Equal(t, "postgres://proxie:storesecret@db:5432/proxie", cfg.TenantStoreURL.String())
+	assert.Empty(t, cfg.Tenants)
 }
 
-func TestLoadRejectsAuditIngestKeyThatIsATenantKey(t *testing.T) {
-	_, err := load(t, map[string]string{
+func TestLoadAuditEnabledSkipsEnvTenants(t *testing.T) {
+	cfg, err := load(t, map[string]string{
 		"PROXIE_AUDIT_ENABLED":     "true",
 		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
-		"PROXIE_AUDIT_INGEST_KEY":  "acme-key",
+		"PROXIE_AUDIT_INGEST_KEY":  "ingest-key",
+		"PROXIE_TENANT_STORE_URL":  "postgres://proxie:storesecret@db:5432/proxie",
+		"PROXIE_API_KEY_ACME":      "acme-key",
 	}, nil)
-	require.Error(t, err)
+	require.NoError(t, err)
 
-	assert.Contains(t, err.Error(), `PROXIE_AUDIT_INGEST_KEY: must not be a key of tenant "acme"`)
-	assert.NotContains(t, err.Error(), "acme-key")
+	assert.Empty(t, cfg.Tenants)
+}
+
+func TestLoadAuditDisabledIgnoresTenantStoreURL(t *testing.T) {
+	cfg, err := load(t, map[string]string{
+		"PROXIE_TENANT_STORE_URL": "postgres://proxie:storesecret@db:5432/proxie",
+	}, nil)
+	require.NoError(t, err)
+
+	assert.False(t, cfg.AuditEnabled)
+	assert.Equal(t, []string{"acme-key"}, cfg.Tenants["acme"].Keys)
 }
 
 func TestLoadRejectsAuditIngestKeyThatIsTheAdminToken(t *testing.T) {
@@ -280,6 +299,7 @@ func TestLoadRejectsAuditIngestKeyThatIsTheAdminToken(t *testing.T) {
 		"PROXIE_AUDIT_ENABLED":     "true",
 		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
 		"PROXIE_AUDIT_INGEST_KEY":  "admin-token",
+		"PROXIE_TENANT_STORE_URL":  "postgres://proxie:storesecret@db:5432/proxie",
 	}, nil)
 	require.Error(t, err)
 

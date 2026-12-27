@@ -56,6 +56,10 @@ type Config struct {
 	Addr      string `name:"addr" env:"PROXIE_ADDR" default:":8080" placeholder:"HOST:PORT" help:"Proxy listen address."`
 	AdminAddr string `name:"admin-addr" env:"PROXIE_ADMIN_ADDR" default:":9090" placeholder:"HOST:PORT" help:"Admin listen address (/healthz, /readyz, /metrics, /config, /tenants). Requires PROXIE_ADMIN_API_TOKEN; do not expose it publicly."`
 
+	// TenantStoreURL is the dedicated Postgres database of organisations and
+	// caller apps. Required when audit is enabled. Unused when audit is off.
+	TenantStoreURL URL `name:"tenant-store-url" env:"PROXIE_TENANT_STORE_URL" placeholder:"URL" help:"Postgres URL of the read-only caller directory, including username and password. Required when audit is enabled."`
+
 	// AdminAPIToken is the credential for the admin listener
 	// (PROXIE_ADMIN_API_TOKEN). It is not a tenant key: it authorizes every
 	// admin endpoint. Env only, so it never appears on the command line.
@@ -69,10 +73,10 @@ type Config struct {
 
 	Log Log `embed:"" prefix:"log-" group:"Logging"`
 
-	// AuditEnabled turns on the audit backend settings. When false,
-	// AuditBackendURL and AuditIngestKey may stay unset. Tenant identity
-	// still comes from the API key lookup.
-	AuditEnabled bool `name:"audit-enabled" env:"PROXIE_AUDIT_ENABLED" default:"false" help:"Require the audit backend URL and ingest key."`
+	// AuditEnabled turns on the audit backend settings and the Postgres
+	// caller directory. When false, AuditBackendURL, AuditIngestKey and
+	// TenantStoreURL may stay unset, and callers come from the environment.
+	AuditEnabled bool `name:"audit-enabled" env:"PROXIE_AUDIT_ENABLED" default:"false" help:"Require the audit backend URL, ingest key and tenant store URL."`
 
 	// AuditBackendURL is the ingest endpoint of the audit backend.
 	AuditBackendURL URL `name:"audit-backend-url" env:"PROXIE_AUDIT_BACKEND_URL" placeholder:"URL" help:"Audit backend base URL (http/https). Required when audit is enabled."`
@@ -82,7 +86,9 @@ type Config struct {
 	AuditIngestKey string `kong:"-"`
 
 	// Tenants maps the lowercased tenant name to its settings. Complete
-	// fills it from the PROXIE_API_KEY_<TENANT> variables.
+	// fills it from the PROXIE_API_KEY_<TENANT> variables when audit is
+	// off. When audit is on, Complete leaves it empty and callers come
+	// from the tenant store.
 	Tenants map[string]Tenant `kong:"-"`
 }
 
@@ -101,6 +107,10 @@ type Log struct {
 // Tenant is one caller of proxie, identified by its proxie keys.
 type Tenant struct {
 	Name string
+	// OrganisationID and CallerAppID are set for store callers. Empty for
+	// environment tenants, whose Name is both identity fields.
+	OrganisationID string
+	CallerAppID    string
 	// Keys are the accepted proxie keys. Several allow key rotation.
 	Keys []string
 	// UpstreamURL is the optional custom upstream. When set, every proxied
@@ -167,6 +177,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Int64("max_entry_bytes", c.MaxEntryBytes),
 		slog.String("addr", c.Addr),
 		slog.String("admin_addr", c.AdminAddr),
+		slog.String("tenant_store_url", redactURL(c.TenantStoreURL.URL)),
 		slog.Bool("admin_api_token_set", c.AdminAPIToken != ""),
 		slog.Bool("audit_enabled", c.AuditEnabled),
 		slog.String("audit_backend_url", redactURL(c.AuditBackendURL.URL)),
@@ -233,7 +244,12 @@ func (c *Config) Complete(environ []string) error {
 	}
 	v := &validator{vars: vars}
 
-	c.Tenants = v.tenants(c.UpstreamURL)
+	if c.AuditEnabled {
+		c.Tenants = map[string]Tenant{}
+		v.requiredWhenAudit("TenantStoreURL", c.TenantStoreURL, "postgres", "postgresql")
+	} else {
+		c.Tenants = v.tenants(c.UpstreamURL)
+	}
 	v.adminToken(c)
 	v.audit(c)
 	if c.CacheEnabled {
@@ -264,6 +280,9 @@ func (c *Config) Complete(environ []string) error {
 	}
 	v.addr("Addr", c.Addr)
 	v.addr("AdminAddr", c.AdminAddr)
+	if !c.AuditEnabled && (c.TenantStoreURL.URL != nil || c.TenantStoreURL.invalid) {
+		v.checkURL(label("TenantStoreURL"), c.TenantStoreURL, "postgres", "postgresql")
+	}
 
 	c.Log.Format = strings.ToLower(strings.TrimSpace(c.Log.Format))
 	if c.Log.Format != "json" && c.Log.Format != "text" {
@@ -320,6 +339,15 @@ func (v *validator) addr(field, addr string) {
 func (v *validator) requiredURL(field string, u URL, schemes ...string) {
 	if u.URL == nil && !u.invalid {
 		v.fail(label(field), "required")
+		return
+	}
+	v.checkURL(label(field), u, schemes...)
+}
+
+// requiredWhenAudit checks a URL that audit mode requires.
+func (v *validator) requiredWhenAudit(field string, u URL, schemes ...string) {
+	if u.URL == nil && !u.invalid {
+		v.fail(label(field), "required when audit is enabled")
 		return
 	}
 	v.checkURL(label(field), u, schemes...)

@@ -1,7 +1,7 @@
 # Local development. Use the Taskfile (`task test`, `task lint`, `task run`)
 # instead of calling compose directly.
 #
-# `task run` starts Redis, Ollama, and proxie. Ollama is the local stand-in
+# `task run` starts Redis, Postgres, Ollama, and proxie. Ollama is the local stand-in
 # for a hosted provider (Anthropic, OpenAI): it is not published on the host,
 # and callers reach it only through proxie, the same way they would reach a
 # hosted provider. The model is pulled once into the ollama volume. Set
@@ -27,8 +27,12 @@ services:
     environment:
       # Lets the cache tests also run against a real Redis.
       PROXIE_TEST_REDIS_URL: redis://redis:6379/15
+      # Lets the tenant-store tests run against the dedicated Postgres.
+      PROXIE_TEST_TENANT_STORE_URL: postgres://proxie:proxie@postgres:5432/proxie?sslmode=disable
     depends_on:
       redis:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
 
   # Same golangci-lint version as CI.
@@ -46,6 +50,20 @@ services:
       - path: .env.test
         required: false
     entrypoint: ["sh", "-c"]
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: proxie
+      POSTGRES_PASSWORD: proxie
+      POSTGRES_DB: proxie
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U proxie -d proxie"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
 
   redis:
     image: redis:8.0-alpine
@@ -110,8 +128,15 @@ services:
       PROXIE_API_KEY_DEV: ${PROXIE_API_KEY_DEV:-change-me}
       PROXIE_REDIS_URL: redis://redis:6379
       PROXIE_CACHE_ENABLED: ${PROXIE_CACHE_ENABLED:-true}
+      # Unused unless .env.proxie sets PROXIE_AUDIT_ENABLED=true (off by
+      # default). The URL includes the compose username and password.
+      # Tests use the same Postgres through PROXIE_TEST_TENANT_STORE_URL.
+      # Load example caller rows with task seed-audit.
+      PROXIE_TENANT_STORE_URL: ${PROXIE_TENANT_STORE_URL:-postgres://proxie:proxie@postgres:5432/proxie?sslmode=disable}
     depends_on:
       redis:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
       ollama-pull:
         condition: service_completed_successfully
@@ -120,3 +145,4 @@ volumes:
   go-mod:
   go-cache:
   ollama:
+  postgres:

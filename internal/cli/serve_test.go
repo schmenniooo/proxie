@@ -94,6 +94,29 @@ func TestServeAdminListenErrorReleasesProxyPort(t *testing.T) {
 	require.NoError(t, again.Close())
 }
 
+func TestServeAuditModeFailsWhenStoreUnreachable(t *testing.T) {
+	env := map[string]string{
+		"PROXIE_CACHE_ENABLED":     "false",
+		"PROXIE_UPSTREAM_URL":      "https://api.example.com",
+		"PROXIE_ADMIN_API_TOKEN":   "admin-secret",
+		"PROXIE_AUDIT_ENABLED":     "true",
+		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
+		"PROXIE_AUDIT_INGEST_KEY":  "ingest-secret",
+		"PROXIE_TENANT_STORE_URL":  "postgres://proxie:storesecret@127.0.0.1:1/proxie?sslmode=disable",
+		"PROXIE_ADDR":              "127.0.0.1:0",
+		"PROXIE_ADMIN_ADDR":        "127.0.0.1:0",
+	}
+	setEnv(t, env)
+
+	code, stdout, stderr := run(t.Context(), "serve", "--log-format", "text")
+
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stderr+stdout, "tenant store unreachable")
+	assert.NotContains(t, stdout, "storesecret")
+	assert.NotContains(t, stderr, "storesecret")
+	assert.NotContains(t, stdout, "msg=listening")
+}
+
 func TestServeInvalidConfig(t *testing.T) {
 	setEnv(t, map[string]string{"PROXIE_LOG_FORMAT": "xml"})
 

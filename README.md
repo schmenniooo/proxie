@@ -35,15 +35,18 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
   (`PROXIE_UPSTREAM_URL_<TENANT>` or `PROXIE_UPSTREAM_URL`) takes
   precedence, for Azure OpenAI, a local model, or any other `http`/`https`
   base URL. The same tenant can call any endpoint of its provider.
-- **Multi-tenant auth.** Callers send `X-Proxie-Key`. Each tenant has its
-  own keys and optional upstream URL. Keys stay in the environment, are
-  compared as hashes, and are never logged. proxie never holds provider
-  keys: `Authorization` and `x-api-key` are forwarded untouched.
-- **Caller identity.** One proxie key is one agent. The key lookup
-  resolves the tenant that owns it. After the key check, a request
-  carries `tenant_id` and `agent_id` from that tenant for audit events.
-  The caller cannot set those values, and the request path does not
-  change them.
+- **Multi-tenant auth.** Callers send `X-Proxie-Key`. With audit off,
+  environment keys stay in `PROXIE_API_KEY_<TENANT>`. With
+  `PROXIE_AUDIT_ENABLED=true`, proxie ignores those env keys and looks the
+  key hash up in Postgres (`PROXIE_TENANT_STORE_URL`, a URL that includes
+  the username and password). Ephor writes that database; proxie only
+  reads it. Keys are compared as hashes and never logged. proxie never
+  holds provider keys: `Authorization` and `x-api-key` are forwarded
+  untouched. Audit is off by default.
+- **Caller identity.** One proxie key is one agent. With audit off,
+  `tenant_id` and `agent_id` are the env tenant name. With audit on, they
+  are the organisation id and caller app id from the store row. The caller
+  cannot set those values, and the request path does not change them.
 - **Streaming.** `Content-Type: text/event-stream` responses are passed
   through as they arrive. A stream is stored only after a clean 2xx end.
   Streaming requests are not coalesced.
@@ -55,8 +58,8 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
   is unreachable at startup and the cache is enabled, proxie exits.
 - **CLI.** One binary: `serve`, `doctor`, `config`, `version`.
 - **Admin listener.** Health, readiness, Prometheus metrics, masked
-  config, and the tenant list on a separate port. Read-only, token
-  protected, not meant to be public.
+  config, the tenant list, and tenant create/rotate/revoke on a separate
+  port. Token protected, not meant to be public.
 - **Safe logs.** Structured logs never include prompts, bodies, headers,
   query strings, or keys.
 
@@ -111,9 +114,12 @@ two env files, each with a committed example that explains it:
   never reaches the proxie container.
 
 Both are gitignored and kept out of the Docker build. `task run` starts proxie,
-Redis, and Ollama with Docker Compose on port 8080 in the background
-(`task down` stops them). The first run downloads the Ollama image and the
-`smollm2:135m` model (kept in a volume after that). Set
+Redis, Postgres, and Ollama with Docker Compose on port 8080 in the background
+(`task down` stops them). Audit stays off unless `.env.proxie` sets
+`PROXIE_AUDIT_ENABLED=true`. To try audit mode, run `task seed-audit` to load
+`docs/audit-seed.sql`, then set the audit variables in `.env.proxie` and
+restart. The seed key is `audit-dev-key`. The first run downloads the Ollama
+image and the `smollm2:135m` model (kept in a volume after that). Set
 `PROXIE_CACHE_ENABLED=false` in `.env.proxie` to run without using Redis.
 
 Ollama stands in for a hosted provider. It is not published on the host.
@@ -173,11 +179,15 @@ No command prints prompts, bodies or keys.
 ## Admin
 
 Health, readiness, metrics, config and tenants are served on
-`PROXIE_ADMIN_ADDR` (default `:9090`), not on the proxy port. The listener
-is read-only. Send `X-Proxie-Admin-Token` with `PROXIE_ADMIN_API_TOKEN`.
-That token is not a tenant key: it can read every tenant. Do not publish
-the port. `task run` does not map it. Probe `/healthz` and `/readyz`, and
-scrape `/metrics`, from a private network.
+`PROXIE_ADMIN_ADDR` (default `:9090`), not on the proxy port. Send
+`X-Proxie-Admin-Token` with `PROXIE_ADMIN_API_TOKEN`. That token is not a
+tenant key: it authorizes every admin endpoint. Do not publish the port.
+`task run` does not map it. Probe `/healthz` and `/readyz`, and scrape
+`/metrics`, from a private network.
+
+`GET /tenants` is read-only. With audit off it lists environment tenants.
+With audit on it lists the current Postgres callers. Create, rotate and
+revoke belong to Ephor.
 
 `/healthz` does not check Redis, so a Redis outage does not restart proxie.
 When the cache is disabled, `/readyz` reports `"redis": "disabled"` and
