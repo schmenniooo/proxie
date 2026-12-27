@@ -59,7 +59,9 @@ func Run(ctx context.Context, cfg config.Config, loadErr error) []Result {
 	if cfg.Log.File != "" {
 		results = append(results, checkLogFile(cfg.Log))
 	}
-	results = append(results, checkRedis(ctx, cfg)...)
+	if cfg.CacheEnabled {
+		results = append(results, checkRedis(ctx, cfg)...)
+	}
 	for _, u := range upstreams(cfg.Tenants) {
 		results = append(results, checkUpstream(ctx, u))
 	}

@@ -7,19 +7,18 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
-	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 )
 
 // New returns a Gin engine with middleware and all routes registered. Every
 // route requires a valid proxie key. Requests under /v1/upstream are served
-// by layer, which answers from the cache or the tenant's upstream. Request
+// by trips, which answers from the cache or the tenant's upstream. Request
 // bodies above maxRequestBytes are streamed through and not cached. metrics
 // records those requests; nil records nothing.
-func New(logger *slog.Logger, a *auth.Authenticator, layer *cache.Layer, maxRequestBytes int64, metrics *Metrics) *gin.Engine {
+func New(logger *slog.Logger, a *auth.Authenticator, trips RoundTripper, maxRequestBytes int64, metrics *Metrics) *gin.Engine {
 	r := gin.New()
 	r.Use(accessLog(logger), recovery(logger), defaultCacheStatus(), requireProxieKey(a))
-	registerRoutes(r, proxyHandler(logger, layer, maxRequestBytes, metrics))
+	registerRoutes(r, proxyHandler(logger, trips, maxRequestBytes, metrics))
 	return r
 }
 
@@ -30,7 +29,8 @@ type AdminOptions struct {
 	Config *config.Config
 	// Token is PROXIE_ADMIN_API_TOKEN. It is not a tenant key.
 	Token *auth.AdminToken
-	// Pinger checks Redis for /readyz. *cache.Redis implements it.
+	// Pinger checks Redis for /readyz. Nil means the cache is disabled:
+	// /readyz reports redis "disabled" and does not ping.
 	Pinger Pinger
 	// RedisTimeout bounds the readiness ping (PROXIE_REDIS_TIMEOUT).
 	RedisTimeout time.Duration

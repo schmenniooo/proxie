@@ -620,3 +620,48 @@ func TestProxyLongStreamOutlivesUpstreamTimeout(t *testing.T) {
 	assert.Equal(t, "abcde", body)
 	assert.Equal(t, int32(1), calls.Load())
 }
+
+func TestPassThroughForwardsWithoutCaching(t *testing.T) {
+	var calls atomic.Int32
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Empty(t, r.Header.Values(cache.Header))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"1"}`)
+	})
+	srv := httptest.NewServer(upstream)
+	t.Cleanup(srv.Close)
+	engine := newPassThroughServer(t, discard(), srv.URL, defaultTimeout, defaultMaxRequestBytes, nil)
+
+	post := func() *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"model":"m"}`))
+		return w
+	}
+
+	first, second := post(), post()
+	assert.Equal(t, http.StatusOK, first.Code)
+	assert.Equal(t, cache.Bypass, first.Header().Get(cache.Header))
+	assert.JSONEq(t, `{"id":"1"}`, first.Body.String())
+	assert.Equal(t, http.StatusOK, second.Code)
+	assert.Equal(t, cache.Bypass, second.Header().Get(cache.Header))
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestPassThroughRejectsDotSegments(t *testing.T) {
+	var c captured
+	srv := httptest.NewServer(c.handler(http.StatusOK, "{}"))
+	t.Cleanup(srv.Close)
+	w := httptest.NewRecorder()
+
+	newPassThroughServer(t, discard(), srv.URL, defaultTimeout, defaultMaxRequestBytes, nil).
+		ServeHTTP(w, newRequest(t, http.MethodGet, "/v1/upstream/%2e%2e/admin"))
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Equal(t, cache.Bypass, w.Header().Get(cache.Header))
+	assert.JSONEq(t, `{"error":"invalid request path"}`, w.Body.String())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	assert.Empty(t, c.path)
+}

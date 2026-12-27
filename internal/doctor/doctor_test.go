@@ -48,6 +48,7 @@ func newConfig(t *testing.T, redisAddr string, upstreams ...string) config.Confi
 	}
 	return config.Config{
 		Tenants:      tenants,
+		CacheEnabled: true,
 		RedisURL:     config.URL{URL: mustURL(t, "redis://"+redisAddr)},
 		RedisTimeout: 200 * time.Millisecond,
 		Log:          config.Log{Format: "json", FileMaxMB: 1},
@@ -139,6 +140,24 @@ func TestRunFailures(t *testing.T) {
 	assert.Contains(t, got["upstream "+down].Detail, "HTTP:")
 	assert.Equal(t, doctor.Fail, got["upstream http://proxie-doctor-test.invalid"].Status)
 	assert.Contains(t, got["upstream http://proxie-doctor-test.invalid"].Detail, "DNS:")
+}
+
+func TestRunSkipsRedisWhenCacheDisabled(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(upstream.Close)
+	cfg := newConfig(t, closedAddr(t), upstream.URL)
+	cfg.CacheEnabled = false
+
+	results := doctor.Run(t.Context(), cfg, nil)
+	got := byCheck(results)
+
+	assert.False(t, doctor.Failed(results))
+	assert.Equal(t, doctor.Pass, got["config"].Status)
+	assert.NotContains(t, got, "redis")
+	assert.NotContains(t, got, "redis maxmemory-policy")
+	assert.Equal(t, doctor.Pass, got["upstream "+upstream.URL].Status)
 }
 
 func TestRunHidesSecrets(t *testing.T) {

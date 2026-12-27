@@ -67,7 +67,7 @@ tasks:
         --data "$TEST_BODY"; echo'
 
   down:
-    desc: Stop and remove the proxie and Redis containers
+    desc: Stop and remove the proxie, Ollama, and Redis containers
     cmds:
       - docker compose down
 

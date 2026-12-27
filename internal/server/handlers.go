@@ -10,15 +10,56 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/cache"
+	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/proxy"
 )
 
 // Handlers are the starting point of business logic.
 
+// RoundTripper answers a proxied request. *cache.Layer implements it, and
+// so does PassThrough when the cache is disabled.
+type RoundTripper interface {
+	RoundTrip(ctx context.Context, tenant config.Tenant, r *http.Request, body []byte, oversize bool) (cache.Outcome, error)
+}
+
+var (
+	_ RoundTripper = (*cache.Layer)(nil)
+	_ RoundTripper = (*PassThrough)(nil)
+)
+
+// PassThrough forwards every request to the tenant's upstream and reports
+// Bypass. It never reads or writes a cache.
+type PassThrough struct {
+	fwd cache.Forwarder
+}
+
+// NewPassThrough returns a PassThrough that forwards with fwd.
+func NewPassThrough(fwd cache.Forwarder) *PassThrough {
+	return &PassThrough{fwd: fwd}
+}
+
+// RoundTrip forwards r to the tenant's upstream. body and oversize are
+// unused: the request body is already on r, and nothing is stored.
+func (p *PassThrough) RoundTrip(ctx context.Context, tenant config.Tenant, r *http.Request, _ []byte, _ bool) (cache.Outcome, error) {
+	// The header is proxie's, not the upstream's.
+	r.Header.Del(cache.Header)
+	resp, err := p.fwd.Forward(ctx, tenant, r) //nolint:bodyclose // caller closes
+	if err != nil {
+		return cache.Outcome{Status: cache.Bypass}, err
+	}
+	if resp.Header == nil {
+		resp.Header = http.Header{}
+	}
+	proxy.RemoveHopHeaders(resp.Header)
+	resp.Header.Del(cache.Header)
+	resp.Header.Set(cache.Header, cache.Bypass)
+	return cache.Outcome{Response: resp, Status: cache.Bypass}, nil
+}
+
 // proxyHandler serves the request from the cache or the tenant's upstream
 // and copies the response back. Upstream failures become 502, upstream
 // timeouts 504. Errors are logged without the URL, headers or body.
-func proxyHandler(logger *slog.Logger, layer *cache.Layer, maxRequestBytes int64, m *Metrics) gin.HandlerFunc {
+func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64, m *Metrics) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		var (
@@ -46,7 +87,7 @@ func proxyHandler(logger *slog.Logger, layer *cache.Layer, maxRequestBytes int64
 			return
 		}
 
-		res, err := layer.RoundTrip(ctx, tenant, withoutPrefix(c.Request), body.Bytes, body.Oversize)
+		res, err := trips.RoundTrip(ctx, tenant, withoutPrefix(c.Request), body.Bytes, body.Oversize)
 		status = res.Status
 		if res.Status != "" {
 			c.Header(cache.Header, res.Status)

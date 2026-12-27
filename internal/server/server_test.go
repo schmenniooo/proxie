@@ -140,6 +140,21 @@ func newServerWithMetrics(t *testing.T, logger *slog.Logger, rawURL string, time
 	return server.New(logger, a, layer, maxRequestBytes, metrics)
 }
 
+// newPassThroughServer returns the engine with tenant "acme" forwarding to
+// rawURL without a cache. Every proxied response is a bypass.
+func newPassThroughServer(t *testing.T, logger *slog.Logger, rawURL string, timeout time.Duration, maxRequestBytes int64, metrics *server.Metrics) *gin.Engine {
+	t.Helper()
+	if metrics == nil {
+		metrics = server.NewMetrics()
+	}
+	u, err := url.Parse(rawURL)
+	require.NoError(t, err)
+	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u}})
+	require.NoError(t, err)
+	fwd := proxy.New(proxy.Options{Timeout: timeout})
+	return server.New(logger, a, server.NewPassThrough(fwd), maxRequestBytes, metrics)
+}
+
 // newRequest returns a request that carries testKey.
 func newRequest(t *testing.T, method, target string) *http.Request {
 	t.Helper()

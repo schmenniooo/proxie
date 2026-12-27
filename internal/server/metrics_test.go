@@ -105,3 +105,25 @@ func TestMetricsRecordCacheOutcomesPerTenant(t *testing.T) {
 		assert.NotContains(t, body, secret)
 	}
 }
+
+func TestMetricsCountDisabledCacheAsBypass(t *testing.T) {
+	metrics := server.NewMetrics()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+	proxy := newPassThroughServer(t, discard(), srv.URL, defaultTimeout, defaultMaxRequestBytes, metrics)
+
+	first := httptest.NewRecorder()
+	proxy.ServeHTTP(first, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"prompt":"prompt-secret"}`))
+	assert.Equal(t, cache.Bypass, first.Header().Get(cache.Header))
+	second := httptest.NewRecorder()
+	proxy.ServeHTTP(second, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"prompt":"prompt-secret"}`))
+	assert.Equal(t, cache.Bypass, second.Header().Get(cache.Header))
+
+	body := scrape(t, metrics)
+	assert.InDelta(t, 2, metricValue(t, body, `proxie_cache_bypasses_total{tenant="acme"}`), 0)
+	assertMetricAbsent(t, body, "proxie_cache_hits_total")
+	assertMetricAbsent(t, body, "proxie_cache_misses_total")
+	assert.InDelta(t, 2, metricValue(t, body, `proxie_request_duration_seconds_count{tenant="acme"}`), 0)
+}

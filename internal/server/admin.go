@@ -24,9 +24,14 @@ func healthz(c *gin.Context) {
 // readyz pings Redis within timeout. proxie fails open, so an unreachable
 // Redis stays 200 with redis "down": a cache outage must not take every
 // replica out of the load balancer. The ping error can repeat a Redis URL,
-// so it is neither returned nor logged.
+// so it is neither returned nor logged. A nil Pinger means the cache is
+// disabled: the response is redis "disabled" and nothing is pinged.
 func readyz(logger *slog.Logger, p Pinger, timeout time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if p == nil {
+			c.JSON(http.StatusOK, gin.H{"status": "ok", "redis": "disabled"})
+			return
+		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 		defer cancel()
 
