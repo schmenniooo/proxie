@@ -128,8 +128,10 @@ services:
       PROXIE_API_KEY_DEV: ${PROXIE_API_KEY_DEV:-change-me}
       PROXIE_REDIS_URL: redis://redis:6379
       PROXIE_CACHE_ENABLED: ${PROXIE_CACHE_ENABLED:-true}
-      # Unused unless .env.proxie sets PROXIE_AUDIT_ENABLED=true. Tests use
-      # the same Postgres through PROXIE_TEST_TENANT_STORE_URL.
+      # Unused unless .env.proxie sets PROXIE_AUDIT_ENABLED=true (off by
+      # default). The URL includes the compose username and password.
+      # Tests use the same Postgres through PROXIE_TEST_TENANT_STORE_URL.
+      # Load example caller rows with task seed-audit.
       PROXIE_TENANT_STORE_URL: ${PROXIE_TENANT_STORE_URL:-postgres://proxie:proxie@postgres:5432/proxie?sslmode=disable}
     depends_on:
       redis:

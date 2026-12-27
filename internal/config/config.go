@@ -58,7 +58,7 @@ type Config struct {
 
 	// TenantStoreURL is the dedicated Postgres database of organisations and
 	// caller apps. Required when audit is enabled. Unused when audit is off.
-	TenantStoreURL URL `name:"tenant-store-url" env:"PROXIE_TENANT_STORE_URL" placeholder:"URL" help:"Postgres URL of the read-only caller directory. Required when audit is enabled."`
+	TenantStoreURL URL `name:"tenant-store-url" env:"PROXIE_TENANT_STORE_URL" placeholder:"URL" help:"Postgres URL of the read-only caller directory, including username and password. Required when audit is enabled."`
 
 	// AdminAPIToken is the credential for the admin listener
 	// (PROXIE_ADMIN_API_TOKEN). It is not a tenant key: it authorizes every

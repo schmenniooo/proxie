@@ -13,7 +13,8 @@ Use [Task](https://taskfile.dev) (`Taskfile.yml`) instead of calling the Go tool
 ```
 task                                          # list tasks
 task build                                    # proxie Docker image
-task run                                      # proxie + Redis + Ollama via compose in the background, settings from .env.proxie
+task run                                      # proxie + Redis + Postgres + Ollama via compose in the background, settings from .env.proxie. Audit stays off by default
+task seed-audit                               # load docs/audit-seed.sql into the local Postgres for audit-mode testing
 task cli -- proxie doctor                     # any command inside the running proxie container (task run first)
 task request                                  # test request through the running proxie, from the TEST_* values in .env.test
 task down                                     # stop the compose containers

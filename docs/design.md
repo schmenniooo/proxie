@@ -146,7 +146,9 @@ caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstre
   with `organisation_id`, `caller_app_id`, `key_hash` (SHA-256 of the
   proxie key), optional `upstream_url`, and a `revoked` flag (or revoked
   rows omitted). Tests create this schema. Production migrations stay in
-  Ephor.
+  Ephor. For local audit-mode testing, `docs/audit-seed.sql` fills the
+  compose Postgres (`task seed-audit`). `PROXIE_AUDIT_ENABLED` stays
+  `false` until it is set in `.env.proxie`.
 - Every route on the proxy port needs a key, unknown paths included, so
   callers without a key learn nothing about the routes. `/healthz`,
   `/readyz`, `/metrics`, `/config` and `/tenants` live on the admin port.
@@ -333,7 +335,7 @@ show up in the process list.
 | `PROXIE_ADDR` | Proxy listen address | `:8080` |
 | `PROXIE_ADMIN_API_TOKEN` | Admin listener token, sent as `X-Proxie-Admin-Token`. Not a tenant key: it authorizes every admin endpoint. Env only | required |
 | `PROXIE_ADMIN_ADDR` | Admin listen address. Do not expose it publicly | `:9090` |
-| `PROXIE_TENANT_STORE_URL` | Postgres URL of the read-only caller directory (`postgres`/`postgresql`). Unused when audit is off | required when audit is enabled |
+| `PROXIE_TENANT_STORE_URL` | Postgres URL of the read-only caller directory, including username and password (`postgres://user:password@host:5432/db`). URL-encode special characters in the password. Unused when audit is off | required when audit is enabled |
 | `PROXIE_UPSTREAM_TIMEOUT` | Upstream, non-streaming, total | `120s` |
 | `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` | Upstream, streaming, time to first piece | `30s` |
 | `PROXIE_STREAM_IDLE_TIMEOUT` | Upstream, streaming, max silence between pieces | `30s` |
@@ -345,7 +347,7 @@ show up in the process list.
 | `PROXIE_LOG_FILE_MAX_MB` | Rotate the log file at this size | `100` |
 | `PROXIE_LOG_FILE_MAX_BACKUPS` | Rotated log files to keep (`0` keeps all) | `5` |
 | `PROXIE_LOG_FILE_MAX_AGE_DAYS` | Delete rotated log files older than this (`0` keeps them) | `14` |
-| `PROXIE_AUDIT_ENABLED` | Require the audit backend URL, ingest key and tenant store URL. Callers then come from Postgres | `false` |
+| `PROXIE_AUDIT_ENABLED` | Require the audit backend URL, ingest key and tenant store URL. Callers then come from Postgres. Local `task run` leaves this off | `false` |
 | `PROXIE_AUDIT_BACKEND_URL` | Audit backend base URL (`http`/`https`) | required when audit is enabled |
 | `PROXIE_AUDIT_INGEST_KEY` | Credential for the audit backend. Env only | required when audit is enabled |
 
@@ -435,7 +437,9 @@ exactly one `_test.go` next to it.
 ## Delivery
 
 - Multi-stage Dockerfile. Docker Compose (`compose.yaml`) runs tests, lint and a
-  local proxie with Redis and Ollama, so development needs only Docker and Task.
+  local proxie with Redis, Postgres and Ollama, so development needs only Docker and Task.
+  Audit stays off by default. `docs/audit-seed.sql` fills the local Postgres
+  for audit-mode testing (`task seed-audit`).
   Ollama is
   the local stand-in for a hosted provider: it is not published on
   the host, and callers reach it only through proxie (`/v1/upstream/...`), the

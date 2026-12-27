@@ -38,10 +38,11 @@ the code is in [`CONTRIBUTING.md`](CONTRIBUTING.md). License: [MIT](LICENSE).
 - **Multi-tenant auth.** Callers send `X-Proxie-Key`. With audit off,
   environment keys stay in `PROXIE_API_KEY_<TENANT>`. With
   `PROXIE_AUDIT_ENABLED=true`, proxie ignores those env keys and looks the
-  key hash up in Postgres (`PROXIE_TENANT_STORE_URL`). Ephor writes that
-  database; proxie only reads it. Keys are compared as hashes and never
-  logged. proxie never holds provider keys: `Authorization` and `x-api-key`
-  are forwarded untouched.
+  key hash up in Postgres (`PROXIE_TENANT_STORE_URL`, a URL that includes
+  the username and password). Ephor writes that database; proxie only
+  reads it. Keys are compared as hashes and never logged. proxie never
+  holds provider keys: `Authorization` and `x-api-key` are forwarded
+  untouched. Audit is off by default.
 - **Caller identity.** One proxie key is one agent. With audit off,
   `tenant_id` and `agent_id` are the env tenant name. With audit on, they
   are the organisation id and caller app id from the store row. The caller
@@ -113,9 +114,12 @@ two env files, each with a committed example that explains it:
   never reaches the proxie container.
 
 Both are gitignored and kept out of the Docker build. `task run` starts proxie,
-Redis, and Ollama with Docker Compose on port 8080 in the background
-(`task down` stops them). The first run downloads the Ollama image and the
-`smollm2:135m` model (kept in a volume after that). Set
+Redis, Postgres, and Ollama with Docker Compose on port 8080 in the background
+(`task down` stops them). Audit stays off unless `.env.proxie` sets
+`PROXIE_AUDIT_ENABLED=true`. To try audit mode, run `task seed-audit` to load
+`docs/audit-seed.sql`, then set the audit variables in `.env.proxie` and
+restart. The seed key is `audit-dev-key`. The first run downloads the Ollama
+image and the `smollm2:135m` model (kept in a volume after that). Set
 `PROXIE_CACHE_ENABLED=false` in `.env.proxie` to run without using Redis.
 
 Ollama stands in for a hosted provider. It is not published on the host.
