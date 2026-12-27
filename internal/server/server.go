@@ -13,10 +13,12 @@ import (
 )
 
 // New returns a Gin engine with middleware and all routes registered. Every
-// route requires a valid proxie key. Requests under /v1/upstream are served
-// by trips, which answers from the cache or the tenant's upstream. Request
-// bodies above maxRequestBytes are streamed through and not cached. metrics
-// records those requests; nil records nothing.
+// route requires a valid proxie key. After the key check, IdentityFrom
+// holds the tenant and agent resolved from that key. Requests under
+// /v1/upstream are served by trips, which answers from the cache or the
+// tenant's upstream. Request bodies above maxRequestBytes are streamed
+// through and not cached. metrics records those requests; nil records
+// nothing.
 func New(logger *slog.Logger, a *auth.Authenticator, trips RoundTripper, maxRequestBytes int64, metrics *Metrics) *gin.Engine {
 	r := gin.New()
 	r.Use(accessLog(logger), recovery(logger), defaultCacheStatus(), requireProxieKey(a))

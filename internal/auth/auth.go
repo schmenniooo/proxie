@@ -2,6 +2,11 @@
 //
 // The tenants themselves are loaded from PROXIE_API_KEY_<TENANT> by
 // internal/config. Keys are environment only and never logged.
+//
+// One proxie key identifies one caller. That caller is the agent: the
+// mapping cannot be set or overridden by a request header. Looking up the
+// key resolves the tenant that owns it. Audit events copy TenantID and
+// AgentID from Identity.
 package auth
 
 import (
@@ -34,24 +39,69 @@ func hashKey(key string) keyHash { return sha256.Sum256([]byte(key)) }
 // never the raw key.
 func HashKey(key string) [sha256.Size]byte { return hashKey(key) }
 
+// Identity is the generic metadata of an authenticated caller. Both IDs
+// come from the tenant that owns the API key: TenantID and AgentID are
+// that tenant's name. One key (or a rotation set of keys) is one agent.
+// Audit events copy these two fields so the backend can keep a separate
+// hash chain per tenant and agent. The request path does not affect them.
+type Identity struct {
+	TenantID string
+	AgentID  string
+}
+
+// Meta returns the identity as generic event metadata.
+func (id Identity) Meta() map[string]string {
+	return map[string]string{
+		"tenant_id": id.TenantID,
+		"agent_id":  id.AgentID,
+	}
+}
+
 // Authenticator answers "which tenant owns this key?".
 //
 // config.Tenant lists keys per tenant, which is the wrong direction for a
 // request: finding the owner would mean looping over every tenant and
-// comparing raw keys. byKey is the inverted index of the same data, built
-// once at startup: the hash of every key points to the tenant that owns it.
-// A request key is hashed once and looked up, so the cost does not grow
-// with the number of keys and the raw key is never compared: lookup timing
-// can only depend on the hash, which reveals nothing usable about the key.
+// comparing raw keys. byKey is the inverted index of the same data: the
+// hash of every key points to the tenant that owns it. A request key is
+// hashed once and looked up, so the cost does not grow with the number of
+// keys and the raw key is never compared: lookup timing can only depend on
+// the hash, which reveals nothing usable about the key.
+//
+// Replace rebuilds the index so tenants created, rotated or revoked at
+// runtime (the admin listener) take effect without a restart. Environment
+// tenants are loaded once and passed in the same map.
 type Authenticator struct {
 	mu    sync.RWMutex
 	byKey map[keyHash]config.Tenant
 }
 
-// New indexes the configured tenants by key hash. It fails if a key belongs
-// to more than one tenant (config already rejects this; New checks again so
-// it is safe to call with any input). Errors never repeat a key.
+// New indexes the configured tenants by key hash. New fails if a key
+// belongs to more than one tenant (config already rejects this; New
+// checks again so it is safe to call with any input). Errors never
+// repeat a key.
 func New(tenants map[string]config.Tenant) (*Authenticator, error) {
+	byKey, err := indexTenants(tenants)
+	if err != nil {
+		return nil, err
+	}
+	return &Authenticator{byKey: byKey}, nil
+}
+
+// Replace swaps in a new tenant set. A failed Replace leaves the previous
+// index in place. Call it after the admin listener creates, rotates or
+// revokes a tenant so Lookup and Identity see the change at once.
+func (a *Authenticator) Replace(tenants map[string]config.Tenant) error {
+	byKey, err := indexTenants(tenants)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.byKey = byKey
+	a.mu.Unlock()
+	return nil
+}
+
+func indexTenants(tenants map[string]config.Tenant) (map[keyHash]config.Tenant, error) {
 	byKey := make(map[keyHash]config.Tenant)
 	for _, name := range slices.Sorted(maps.Keys(tenants)) {
 		tenant := tenants[name]
@@ -66,7 +116,7 @@ func New(tenants map[string]config.Tenant) (*Authenticator, error) {
 			byKey[h] = tenant
 		}
 	}
-	return &Authenticator{byKey: byKey}, nil
+	return byKey, nil
 }
 
 // AdminToken is the credential for the admin listener. The raw token is
@@ -113,6 +163,18 @@ func (a *Authenticator) LookupHash(hash [sha256.Size]byte) (config.Tenant, bool)
 	defer a.mu.RUnlock()
 	tenant, ok := a.byKey[hash]
 	return tenant, ok
+}
+
+// Identity returns the tenant_id and agent_id of the caller that owns key.
+// The key is hashed and looked up; the tenant that owns it is the
+// identity. A missing, unknown or revoked key matches no identity, so a
+// later audit event cannot be attributed to another agent.
+func (a *Authenticator) Identity(key string) (Identity, bool) {
+	tenant, ok := a.Lookup(key)
+	if !ok {
+		return Identity{}, false
+	}
+	return Identity{TenantID: tenant.Name, AgentID: tenant.Name}, true
 }
 
 // PutHashed indexes tenant under hashes, replacing any previous hashes of

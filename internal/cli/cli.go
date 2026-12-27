@@ -23,7 +23,8 @@ then to its default. Environment tenants use PROXIE_API_KEY_<TENANT>
 (comma-separated keys) and optionally PROXIE_UPSTREAM_URL_<TENANT>.
 PROXIE_TENANT_STORE enables runtime tenant management on the admin
 listener. The admin listener uses PROXIE_ADMIN_API_TOKEN, environment
-only. It is not a tenant key.`
+only. It is not a tenant key. The API key resolves the tenant and the
+agent. PROXIE_AUDIT_INGEST_KEY is environment only.`
 
 // CLI is the root command. The embedded config makes every setting a flag
 // that all commands share.

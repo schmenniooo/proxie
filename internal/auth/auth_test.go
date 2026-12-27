@@ -53,6 +53,76 @@ func TestLookupRejectsUnknownAndEmptyKeys(t *testing.T) {
 	}
 }
 
+func TestIdentityMapsCallerToCustomerAndAgent(t *testing.T) {
+	a, err := auth.New(tenants())
+	require.NoError(t, err)
+
+	for key, tenant := range map[string]string{"acme-old": "acme", "acme-new": "acme", "beta-key": "beta"} {
+		id, ok := a.Identity(key)
+		require.True(t, ok, key)
+		assert.Equal(t, auth.Identity{TenantID: tenant, AgentID: tenant}, id, key)
+		assert.Equal(t, map[string]string{"tenant_id": tenant, "agent_id": tenant}, id.Meta(), key)
+	}
+}
+
+func TestIdentityRejectsUnknownAndEmptyKeys(t *testing.T) {
+	a, err := auth.New(tenants())
+	require.NoError(t, err)
+
+	for _, key := range []string{"", "nope", "beta-key "} {
+		_, ok := a.Identity(key)
+		assert.False(t, ok, "%q", key)
+	}
+	_, ok := (*auth.Authenticator)(nil).Identity("acme-old")
+	assert.False(t, ok)
+}
+
+func TestReplaceFollowsCreateRotateAndRevoke(t *testing.T) {
+	a, err := auth.New(tenants())
+	require.NoError(t, err)
+
+	created := tenants()
+	created["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"gamma-key"}}
+	require.NoError(t, a.Replace(created))
+
+	id, ok := a.Identity("gamma-key")
+	require.True(t, ok)
+	assert.Equal(t, auth.Identity{TenantID: "gamma", AgentID: "gamma"}, id)
+
+	rotated := tenants()
+	rotated["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"gamma-new"}}
+	require.NoError(t, a.Replace(rotated))
+
+	_, ok = a.Identity("gamma-key")
+	assert.False(t, ok)
+	id, ok = a.Identity("gamma-new")
+	require.True(t, ok)
+	assert.Equal(t, "gamma", id.AgentID)
+	assert.Equal(t, "gamma", id.TenantID)
+
+	require.NoError(t, a.Replace(tenants()))
+	_, ok = a.Identity("gamma-new")
+	assert.False(t, ok)
+	id, ok = a.Identity("acme-new")
+	require.True(t, ok)
+	assert.Equal(t, "acme", id.AgentID)
+}
+
+func TestReplaceKeepsPreviousIndexOnError(t *testing.T) {
+	a, err := auth.New(tenants())
+	require.NoError(t, err)
+
+	bad := tenants()
+	bad["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"beta-key"}}
+	err = a.Replace(bad)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "beta-key")
+
+	id, ok := a.Identity("beta-key")
+	require.True(t, ok)
+	assert.Equal(t, "beta", id.AgentID)
+}
+
 func TestNewRejectsSharedKeyWithoutRepeatingIt(t *testing.T) {
 	ts := tenants()
 	ts["gamma"] = config.Tenant{Name: "gamma", Keys: []string{"beta-key"}}
