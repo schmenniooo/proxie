@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/gin-gonic/gin"
+	"github.com/schmenniooo/proxie/internal/audit"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
@@ -51,6 +52,31 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	gin.SetMode(gin.ReleaseMode)
 
 	logger.Info("starting proxie", slog.String("version", version), slog.Any("config", *cfg))
+
+	var emitter *audit.BatchEmitter
+	if cfg.AuditEnabled {
+		priv, err := audit.LoadHostKey(cfg.AuditHostKeyFile, cfg.AuditHostKey)
+		if err != nil {
+			return fmt.Errorf("invalid configuration:\naudit host key: %w", err)
+		}
+		signer, err := audit.NewSigner(priv)
+		if err != nil {
+			return fmt.Errorf("invalid configuration:\naudit host key: %w", err)
+		}
+		emitter, err = audit.NewEmitter(audit.Options{
+			BackendURL:        cfg.AuditBackendURL.URL,
+			IngestKey:         cfg.AuditIngestKey,
+			RegisterToken:     cfg.AuditRegisterToken,
+			Signer:            signer,
+			BufferSize:        cfg.AuditBufferSize,
+			BatchSize:         cfg.AuditBatchSize,
+			HeartbeatInterval: cfg.AuditHeartbeatInterval,
+			Logger:            logger,
+		})
+		if err != nil {
+			return fmt.Errorf("audit emitter: %w", err)
+		}
+	}
 
 	fwd := proxy.New(proxy.Options{
 		Timeout:                cfg.UpstreamTimeout,
@@ -111,6 +137,15 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
 	metrics := server.NewMetrics()
+	if emitter != nil {
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
+			if err := emitter.Close(closeCtx); err != nil {
+				logger.Warn("audit flush incomplete")
+			}
+		}()
+	}
 	if err := server.RunAll(ctx, []server.Endpoint{
 		{Listener: proxyLn, Handler: server.New(logger, directory, trips, cfg.MaxRequestBytes, metrics)},
 		{Listener: adminLn, Handler: server.NewAdmin(logger, server.AdminOptions{

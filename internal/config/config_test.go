@@ -126,6 +126,7 @@ func TestLoadOverrides(t *testing.T) {
 		"PROXIE_AUDIT_ENABLED":             "true",
 		"PROXIE_AUDIT_BACKEND_URL":         "https://audit.example.com/ingest",
 		"PROXIE_AUDIT_INGEST_KEY":          "ingest-secret",
+		"PROXIE_AUDIT_HOST_KEY":            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
 	}, nil)
 	require.NoError(t, err)
 
@@ -253,6 +254,7 @@ func TestLoadAuditEnabledRequiresIdentitySettingsTogether(t *testing.T) {
 	assert.Contains(t, err.Error(), "--audit-backend-url ($PROXIE_AUDIT_BACKEND_URL): required when audit is enabled")
 	assert.Contains(t, err.Error(), "PROXIE_AUDIT_INGEST_KEY: required when audit is enabled")
 	assert.Contains(t, err.Error(), "--tenant-store-url ($PROXIE_TENANT_STORE_URL): required when audit is enabled")
+	assert.Contains(t, err.Error(), "PROXIE_AUDIT_HOST_KEY: required when audit is enabled")
 }
 
 func TestLoadAuditEnabledAcceptsIdentitySettings(t *testing.T) {
@@ -260,6 +262,7 @@ func TestLoadAuditEnabledAcceptsIdentitySettings(t *testing.T) {
 		"PROXIE_AUDIT_ENABLED":     "true",
 		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
 		"PROXIE_AUDIT_INGEST_KEY":  "ingest-key",
+		"PROXIE_AUDIT_HOST_KEY":    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
 		"PROXIE_TENANT_STORE_URL":  "postgres://proxie:storesecret@db:5432/proxie",
 	}, nil)
 	require.NoError(t, err)
@@ -276,6 +279,7 @@ func TestLoadAuditEnabledSkipsEnvTenants(t *testing.T) {
 		"PROXIE_AUDIT_ENABLED":     "true",
 		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
 		"PROXIE_AUDIT_INGEST_KEY":  "ingest-key",
+		"PROXIE_AUDIT_HOST_KEY":    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
 		"PROXIE_TENANT_STORE_URL":  "postgres://proxie:storesecret@db:5432/proxie",
 		"PROXIE_API_KEY_ACME":      "acme-key",
 	}, nil)
@@ -299,6 +303,7 @@ func TestLoadRejectsAuditIngestKeyThatIsTheAdminToken(t *testing.T) {
 		"PROXIE_AUDIT_ENABLED":     "true",
 		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
 		"PROXIE_AUDIT_INGEST_KEY":  "admin-token",
+		"PROXIE_AUDIT_HOST_KEY":    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
 		"PROXIE_TENANT_STORE_URL":  "postgres://proxie:storesecret@db:5432/proxie",
 	}, nil)
 	require.Error(t, err)
@@ -346,13 +351,14 @@ func TestConfigLogValueMasksSecrets(t *testing.T) {
 		"PROXIE_ADMIN_API_TOKEN":   "admintokensecret",
 		"PROXIE_AUDIT_BACKEND_URL": "https://user:auditurlsecret@audit.example.com/v1?key=auditquery",
 		"PROXIE_AUDIT_INGEST_KEY":  "ingestsecret",
+		"PROXIE_AUDIT_HOST_KEY":    "hostkeysecret9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
 	}, nil)
 	require.NoError(t, err)
 
 	var buf bytes.Buffer
 	slog.New(slog.NewJSONHandler(&buf, nil)).Info("config", "config", cfg)
 
-	for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret", "admintokensecret", "auditurlsecret", "auditquery", "ingestsecret"} {
+	for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret", "admintokensecret", "auditurlsecret", "auditquery", "ingestsecret", "hostkeysecret"} {
 		assert.NotContains(t, buf.String(), secret)
 	}
 	assert.Contains(t, buf.String(), "api.example.com/v1")
@@ -360,6 +366,7 @@ func TestConfigLogValueMasksSecrets(t *testing.T) {
 	assert.Contains(t, buf.String(), `"admin_api_token_set":true`)
 	assert.Contains(t, buf.String(), `"cache_enabled":true`)
 	assert.Contains(t, buf.String(), `"audit_ingest_key_set":true`)
+	assert.Contains(t, buf.String(), `"audit_host_key_set":true`)
 	assert.Contains(t, buf.String(), "audit.example.com")
 	assert.Contains(t, buf.String(), `"tenants":{"acme":{"keys":2,`)
 	assert.Contains(t, buf.String(), "cache:6379")
@@ -374,13 +381,14 @@ func TestWriteMaskedJSONHidesSecrets(t *testing.T) {
 		"PROXIE_ADMIN_API_TOKEN":   "admintokensecret",
 		"PROXIE_AUDIT_BACKEND_URL": "https://user:auditurlsecret@audit.example.com/v1?key=auditquery",
 		"PROXIE_AUDIT_INGEST_KEY":  "ingestsecret",
+		"PROXIE_AUDIT_HOST_KEY":    "hostkeysecret9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
 	}, nil)
 	require.NoError(t, err)
 
 	var buf bytes.Buffer
 	require.NoError(t, cfg.WriteMaskedJSON(&buf))
 
-	for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret", "admintokensecret", "auditurlsecret", "auditquery", "ingestsecret"} {
+	for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret", "admintokensecret", "auditurlsecret", "auditquery", "ingestsecret", "hostkeysecret"} {
 		assert.NotContains(t, buf.String(), secret)
 	}
 	var got map[string]any
@@ -578,6 +586,8 @@ func TestAPIKeysAreNotFlags(t *testing.T) {
 			for _, env := range f.Envs {
 				assert.False(t, strings.HasPrefix(env, "PROXIE_API_KEY"), "flag --%s reads $%s", f.Name, env)
 				assert.NotEqual(t, "PROXIE_AUDIT_INGEST_KEY", env, "flag --%s", f.Name)
+				assert.NotEqual(t, "PROXIE_AUDIT_HOST_KEY", env, "flag --%s", f.Name)
+				assert.NotEqual(t, "PROXIE_AUDIT_REGISTER_TOKEN", env, "flag --%s", f.Name)
 			}
 		}
 	}

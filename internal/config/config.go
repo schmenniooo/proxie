@@ -85,6 +85,28 @@ type Config struct {
 	// Env only, so it never appears on the command line.
 	AuditIngestKey string `kong:"-"`
 
+	// AuditHostKeyFile is the path of the Ed25519 host private key.
+	// The file must be mode 0600. The key itself is never logged.
+	AuditHostKeyFile string `name:"audit-host-key-file" env:"PROXIE_AUDIT_HOST_KEY_FILE" placeholder:"PATH" help:"File holding the Ed25519 audit host private key (mode 0600). Required when audit is enabled unless PROXIE_AUDIT_HOST_KEY is set."`
+
+	// AuditHostKey is the Ed25519 host private key (hex seed, hex key,
+	// base64 or PEM). Env only, so it never appears on the command line.
+	AuditHostKey string `kong:"-"`
+
+	// AuditRegisterToken is an optional one-time token for host key
+	// registration. Env only.
+	AuditRegisterToken string `kong:"-"`
+
+	// AuditBufferSize is the ring buffer capacity. Overflow drops the
+	// oldest event and records a gap instead of blocking.
+	AuditBufferSize int `name:"audit-buffer-size" env:"PROXIE_AUDIT_BUFFER_SIZE" default:"1024" help:"Audit ring buffer capacity. Overflow drops events and records a gap."`
+
+	// AuditBatchSize is how many events one signed batch holds.
+	AuditBatchSize int `name:"audit-batch-size" env:"PROXIE_AUDIT_BATCH_SIZE" default:"32" help:"Max events in one signed audit batch."`
+
+	// AuditHeartbeatInterval is how often a signed heartbeat is sent.
+	AuditHeartbeatInterval time.Duration `name:"audit-heartbeat-interval" env:"PROXIE_AUDIT_HEARTBEAT_INTERVAL" default:"15s" help:"Interval between signed audit heartbeats."`
+
 	// Tenants maps the lowercased tenant name to its settings. Complete
 	// fills it from the PROXIE_API_KEY_<TENANT> variables when audit is
 	// off. When audit is on, Complete leaves it empty and callers come
@@ -182,6 +204,12 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("audit_enabled", c.AuditEnabled),
 		slog.String("audit_backend_url", redactURL(c.AuditBackendURL.URL)),
 		slog.Bool("audit_ingest_key_set", c.AuditIngestKey != ""),
+		slog.String("audit_host_key_file", c.AuditHostKeyFile),
+		slog.Bool("audit_host_key_set", c.AuditHostKey != "" || c.AuditHostKeyFile != ""),
+		slog.Bool("audit_register_token_set", c.AuditRegisterToken != ""),
+		slog.Int("audit_buffer_size", c.AuditBufferSize),
+		slog.Int("audit_batch_size", c.AuditBatchSize),
+		slog.String("audit_heartbeat_interval", c.AuditHeartbeatInterval.String()),
 		slog.String("upstream_timeout", c.UpstreamTimeout.String()),
 		slog.String("stream_first_byte_timeout", c.StreamFirstByteTimeout.String()),
 		slog.String("stream_idle_timeout", c.StreamIdleTimeout.String()),
@@ -264,6 +292,7 @@ func (c *Config) Complete(environ []string) error {
 		"StreamFirstByteTimeout": c.StreamFirstByteTimeout,
 		"StreamIdleTimeout":      c.StreamIdleTimeout,
 		"ShutdownTimeout":        c.ShutdownTimeout,
+		"AuditHeartbeatInterval": c.AuditHeartbeatInterval,
 	}
 	if c.CacheEnabled {
 		durations["CacheTTL"] = c.CacheTTL
@@ -275,6 +304,8 @@ func (c *Config) Complete(environ []string) error {
 		}
 	}
 	v.minimum("MaxRequestBytes", c.MaxRequestBytes, 1)
+	v.minimum("AuditBufferSize", int64(c.AuditBufferSize), 1)
+	v.minimum("AuditBatchSize", int64(c.AuditBatchSize), 1)
 	if c.CacheEnabled {
 		v.minimum("MaxEntryBytes", c.MaxEntryBytes, 1)
 	}
@@ -372,6 +403,9 @@ func (v *validator) checkURL(name string, u URL, schemes ...string) bool {
 // ingest key is environment only. Errors never repeat a key or a URL.
 func (v *validator) audit(c *Config) {
 	c.AuditIngestKey = strings.TrimSpace(v.vars["PROXIE_AUDIT_INGEST_KEY"])
+	c.AuditHostKey = strings.TrimSpace(v.vars["PROXIE_AUDIT_HOST_KEY"])
+	c.AuditRegisterToken = strings.TrimSpace(v.vars["PROXIE_AUDIT_REGISTER_TOKEN"])
+	c.AuditHostKeyFile = strings.TrimSpace(c.AuditHostKeyFile)
 	if !c.AuditEnabled {
 		if c.AuditBackendURL.URL != nil || c.AuditBackendURL.invalid {
 			v.checkURL(label("AuditBackendURL"), c.AuditBackendURL, "http", "https")
@@ -386,6 +420,11 @@ func (v *validator) audit(c *Config) {
 	const ingest = "PROXIE_AUDIT_INGEST_KEY"
 	if c.AuditIngestKey == "" {
 		v.fail(ingest, "required when audit is enabled")
+	}
+	if c.AuditHostKey == "" && c.AuditHostKeyFile == "" {
+		v.fail("PROXIE_AUDIT_HOST_KEY", "required when audit is enabled (or set --audit-host-key-file)")
+	}
+	if c.AuditIngestKey == "" {
 		return
 	}
 	if c.AuditIngestKey == c.AdminAPIToken && c.AdminAPIToken != "" {
