@@ -45,7 +45,10 @@ caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstre
 - The caller supplies the endpoint path. proxie removes the path prefix and
   appends the rest to the resolved upstream base URL.
 
-  Built-in provider prefixes, used when the tenant has no custom upstream:
+  Built-in provider prefixes are used only when the tenant has no custom
+  upstream. A custom upstream is `PROXIE_UPSTREAM_URL_<TENANT>`, or
+  `PROXIE_UPSTREAM_URL` when the tenant has no URL of its own. If either
+  value is set, every prefix, including `/v1/openai`, goes to that URL.
 
   ```
   SDK base URL       http://proxie:8080/v1/openai
@@ -66,11 +69,17 @@ caller app ──▶ proxie ──▶ LLM provider (path prefix or custom upstre
   forwarded to       POST https://api.anthropic.com/v1/messages
   ```
 
-  A configured custom upstream (`PROXIE_UPSTREAM_URL_<TENANT>` or
-  `PROXIE_UPSTREAM_URL`) takes precedence over the built-in hosts. The
-  prefix is still stripped, so Azure OpenAI or a local model can sit behind
-  the same provider paths. The same tenant can call any endpoint of its
-  provider (`/v1/messages`, `/v1/models`, ...) without config changes.
+  When a custom upstream is set, the prefix is still stripped, so Azure
+  OpenAI or a local model can sit behind the same provider paths:
+
+  ```
+  SDK request        POST http://proxie:8080/v1/openai/v1/chat/completions
+  tenant upstream    http://ollama:11434
+  forwarded to       POST http://ollama:11434/v1/chat/completions
+  ```
+
+  The same tenant can call any endpoint of its provider (`/v1/messages`,
+  `/v1/models`, ...) without config changes.
   Paths outside the prefixes get `404` (after the key check). The version
   comes first, so later routes of proxie's own API sit next to the proxy
   under `/v1` (and a `/v2` can follow).
