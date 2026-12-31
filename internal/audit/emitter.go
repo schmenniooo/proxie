@@ -107,6 +107,9 @@ type tenantCounters struct {
 	lastSeq uint64
 }
 
+// errUnsent is returned by Close when events or gaps could not be delivered.
+var errUnsent = errors.New("audit: events or gaps left unsent")
+
 // Compile-time check that *BatchEmitter implements Emitter.
 var _ Emitter = (*BatchEmitter)(nil)
 
@@ -282,8 +285,9 @@ func (e *BatchEmitter) Detail() Detail {
 }
 
 // Close stops accepting events and lets the loop send what is pending. It
-// returns nil once everything was handled, or the error of ctx when time ran
-// out first; events still queued then are lost. Later calls do nothing.
+// returns nil once everything was sent, the error of ctx when time ran out
+// first, or errUnsent when the backend refused the rest. What is unsent then is
+// lost. Later calls do nothing.
 func (e *BatchEmitter) Close(ctx context.Context) error {
 	if e == nil {
 		return nil
@@ -301,6 +305,9 @@ func (e *BatchEmitter) Close(ctx context.Context) error {
 	close(e.stop)
 	select {
 	case <-e.done:
+		if e.buf.pending() {
+			return errUnsent
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -529,11 +536,12 @@ func (e *BatchEmitter) sendFront(ctx context.Context, limit int) (int, error) {
 // sendGaps reports the pending gaps, one request per tenant. They are not
 // attached to events: a rejection would not tell which of the two is at
 // fault. A rejected tenant's gaps stay pending and the other tenants are still
-// tried. Any other failure ends the attempt. The first error is returned.
+// tried. Any other failure ends the attempt. The error wraps errRejected only
+// when every unsent gap was rejected, so a retry cannot help.
 func (e *BatchEmitter) sendGaps(ctx context.Context) error {
 	gaps := e.buf.takeGaps()
 	var unsent []Gap
-	var first error
+	var failure error
 	for len(gaps) > 0 {
 		end := slices.IndexFunc(gaps, func(g Gap) bool { return g.TenantID != gaps[0].TenantID })
 		if end < 0 {
@@ -548,9 +556,7 @@ func (e *BatchEmitter) sendGaps(ctx context.Context) error {
 			e.errors.Add(1)
 			e.degraded.Store(true)
 			e.log.Warn("audit gap report failed", slog.Int("gaps", end))
-			if first == nil {
-				first = err
-			}
+			failure = err // a recoverable failure is last and wins
 			if !errors.Is(err, errRejected) {
 				unsent = append(unsent, gaps...)
 				break
@@ -560,7 +566,7 @@ func (e *BatchEmitter) sendGaps(ctx context.Context) error {
 		gaps = gaps[end:]
 	}
 	e.buf.settleGaps(unsent)
-	return first
+	return failure
 }
 
 // discard gives up on events the backend rejected for good. They count as

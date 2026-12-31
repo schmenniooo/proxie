@@ -249,6 +249,35 @@ func TestCloseBacksOffWhileTheBackendIsDown(t *testing.T) {
 	assert.Equal(t, 1, em.Status().QueueLength)
 }
 
+func TestCloseRetriesGapsThatCanStillBeDelivered(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.rejectGapsOf = "acme"
+	em, err := audit.NewEmitter(audit.Options{
+		BackendURL:        backend.URL,
+		Signer:            testSigner(t),
+		BufferSize:        16,
+		BatchSize:         8,
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     time.Hour, // only Close sends
+		BinaryHash:        "aa",
+	})
+	require.NoError(t, err)
+	waitForStart(t, backend)
+	// Both events are rejected (as a pair, then one by one) and become gaps.
+	// Then the gap of acme is rejected and the one of zeta fails once.
+	backend.rejectBatches(400, 400, 400, 400, http.StatusServiceUnavailable)
+	em.Emit(audit.Event{TenantID: "acme", AgentID: "app"})
+	em.Emit(audit.Event{TenantID: "zeta", AgentID: "app"})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err = em.Close(ctx)
+
+	assert.True(t, reportedGap(backend, audit.Gap{TenantID: "zeta", AgentID: "app", FromSeq: 1, ToSeq: 1, Dropped: 1}))
+	require.Error(t, err, "the gap of acme was never delivered")
+	assert.NoError(t, ctx.Err(), "a final rejection must not use up the shutdown time")
+}
+
 func TestStatusDisabledWhenEmitterNil(t *testing.T) {
 	var em *audit.BatchEmitter
 	assert.Equal(t, audit.StatusDisabled, em.Status().State)
