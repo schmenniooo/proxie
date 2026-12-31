@@ -428,7 +428,8 @@ process at once. One listener dying stops the other as well.
 
 ## Observability
 
-- Structured logging with `log/slog`, JSON by default. Prompts, bodies,
+- Structured logging with `log/slog`, JSON by default. JSON lines carry the
+  text as `message` and the level in lower case, as Railway expects. Prompts, bodies,
   headers, query strings and keys are never logged. The access log records
   method, path, status, latency and size.
 - Logs always go to stdout (containers, `awslogs`, `kubectl logs`). With

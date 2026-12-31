@@ -21,11 +21,14 @@ func TestNewWritesJSONToStdout(t *testing.T) {
 	logger, closer, err := logging.New(config.Log{Level: slog.LevelInfo, Format: "json"}, &stdout)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
-	logger.Info("hello", "n", 1)
+	logger.Info("hello", "n", 1, slog.Group("sub", "msg", "kept"))
 
 	var line map[string]any
 	require.NoError(t, json.Unmarshal(stdout.Bytes(), &line))
-	assert.Equal(t, "hello", line["msg"])
+	assert.Equal(t, "hello", line["message"])
+	assert.Equal(t, "info", line["level"])
+	assert.NotContains(t, line, "msg")
+	assert.Equal(t, map[string]any{"msg": "kept"}, line["sub"], "only the top level is renamed")
 	assert.InDelta(t, 1, line["n"], 0)
 }
 
@@ -70,8 +73,8 @@ func TestNewWritesToFileAndStdout(t *testing.T) {
 
 	file, err := os.ReadFile(path)
 	require.NoError(t, err)
-	assert.Contains(t, string(file), `"msg":"both"`)
-	assert.Contains(t, stdout.String(), `"msg":"both"`)
+	assert.Contains(t, string(file), `"message":"both"`)
+	assert.Contains(t, stdout.String(), `"message":"both"`)
 }
 
 func TestNewFailsWhenLogDirIsMissing(t *testing.T) {
