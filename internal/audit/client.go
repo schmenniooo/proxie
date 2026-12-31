@@ -18,7 +18,7 @@ const (
 	pathRegister  = "/v1/keys"
 	pathBatches   = "/v1/batches"
 	pathHeartbeat = "/v1/heartbeats"
-	tokenHeader   = "X-Audit-Ingest-Key"
+	tokenHeader   = "X-Audit-Backend-Api-Token"
 )
 
 // errRejected marks an answer that refuses the content of a request, so

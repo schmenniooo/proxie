@@ -15,11 +15,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestClientSendsBackendAPITokenAndSignedBatch(t *testing.T) {
+func TestClientSendsAPITokenAndSignedBatch(t *testing.T) {
 	var gotKey string
 	var gotBatch audit.Batch
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotKey = r.Header.Get("X-Audit-Ingest-Key")
+		gotKey = r.Header.Get("X-Audit-Backend-Api-Token")
 		body, _ := io.ReadAll(r.Body)
 		if r.URL.Path == "/v1/batches" {
 			assert.NoError(t, json.Unmarshal(body, &gotBatch))
