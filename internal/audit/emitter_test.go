@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,8 +51,7 @@ func TestEmitAssignsSequentialProducerSeq(t *testing.T) {
 	assert.Equal(t, uint64(1), batches[0].Events[0].ProducerSeq)
 	assert.Equal(t, uint64(2), batches[0].Events[1].ProducerSeq)
 	assert.Equal(t, batches[0].ProducerHash, mustHash(t, batches[0].Events))
-	assert.True(t, audit.Verify(testSigner(t).PublicKey(), audit.DomainBatch,
-		[]byte(batches[0].ProducerHash+"\n1\n2\n"+batches[0].KeyID), batches[0].HostSig))
+	assertSigned(t, batches[0])
 	require.NotEmpty(t, beats)
 	assert.Equal(t, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", beats[0].BinaryHash)
 }
@@ -130,7 +130,7 @@ func TestDropsDuringASendAreReportedInALaterBatch(t *testing.T) {
 }
 
 func TestRejectedBatchBecomesAGapAndDoesNotBlockLaterEvents(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusConflict, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+	for _, status := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			backend := newFakeBackend(t)
 			backend.rejectBatches(status)
@@ -148,7 +148,8 @@ func TestRejectedBatchBecomesAGapAndDoesNotBlockLaterEvents(t *testing.T) {
 			}, 2*time.Second, 10*time.Millisecond)
 			assert.False(t, delivered(backend, 1))
 			assert.Equal(t, uint64(1), em.Detail().Tenants["acme"].Dropped)
-			assert.Zero(t, em.Detail().Tenants["acme"].QueueLen)
+			// The backend has the event before the emitter has read the answer.
+			require.Eventually(t, func() bool { return em.Detail().Tenants["acme"].QueueLen == 0 }, 2*time.Second, 5*time.Millisecond)
 		})
 	}
 }
@@ -284,9 +285,196 @@ func TestStatusDisabledWhenEmitterNil(t *testing.T) {
 	assert.Equal(t, audit.StatusDisabled, audit.NopEmitter{}.Status().State)
 }
 
-func mustHash(t *testing.T, events []audit.ProducerEvent) string {
+func newTestEmitter(t *testing.T, backend *fakeBackend, buf, batch int, flush time.Duration) *audit.BatchEmitter {
 	t.Helper()
-	h, err := audit.ProducerHash(events)
+	em, err := audit.NewEmitter(audit.Options{
+		BackendURL:        backend.URL,
+		Signer:            testSigner(t),
+		BufferSize:        buf,
+		BatchSize:         batch,
+		HeartbeatInterval: time.Hour,
+		FlushInterval:     flush,
+		BinaryHash:        "aa",
+	})
+	require.NoError(t, err)
+	return em
+}
+
+func TestEachStartHasItsOwnSignedEpoch(t *testing.T) {
+	backend := newFakeBackend(t)
+	for range 2 {
+		em := startEmitter(t, backend, 16, 8)
+		em.Emit(sampleEvent())
+		require.NoError(t, em.Close(t.Context()))
+	}
+
+	batches, beats := backend.snapshot()
+	require.Len(t, batches, 2)
+	assert.NotEmpty(t, batches[0].Epoch)
+	assert.NotEqual(t, batches[0].Epoch, batches[1].Epoch, "both start at sequence 1")
+	assert.Equal(t, batches[1].Epoch, beats[len(beats)-1].Epoch)
+	for _, b := range batches {
+		assertSigned(t, b)
+	}
+}
+
+func TestSequencesAreReportedPerAgent(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := newTestEmitter(t, backend, 16, 8, time.Hour)
+	for _, tenant := range []string{"acme", "acme", "zeta"} {
+		em.Emit(audit.Event{TenantID: tenant, AgentID: "app"})
+	}
+	require.NoError(t, em.Close(t.Context()))
+
+	batches, beats := backend.snapshot()
+	require.Len(t, batches, 1)
+	assert.Equal(t, []audit.SeqRange{
+		{TenantID: "acme", AgentID: "app", FirstSeq: 1, LastSeq: 2},
+		{TenantID: "zeta", AgentID: "app", FirstSeq: 1, LastSeq: 1},
+	}, batches[0].Ranges)
+	assert.Equal(t, []audit.LastSeq{
+		{TenantID: "acme", AgentID: "app", Seq: 2},
+		{TenantID: "zeta", AgentID: "app", Seq: 1},
+	}, beats[len(beats)-1].LastSeqs)
+}
+
+func TestSignatureCoversGaps(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.rejectModel = "bad"
+	em := startEmitter(t, backend, 16, 8)
+	em.Emit(audit.Event{TenantID: "acme", AgentID: "app", Meta: audit.Meta{Model: "bad"}})
+	require.NoError(t, em.Close(t.Context()))
+
+	batches, _ := backend.snapshot()
+	require.Len(t, batches, 1)
+	require.Len(t, batches[0].Gaps, 1)
+	assertSigned(t, batches[0])
+	forged := batches[0]
+	forged.Gaps = []audit.Gap{{TenantID: "acme", AgentID: "app", FromSeq: 1, ToSeq: 10000, Dropped: 10000}}
+	assert.False(t, signatureValid(t, forged))
+}
+
+func TestStoredEventsAreNotReportedAsLost(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.loseAnswers = 1
+	em := newTestEmitter(t, backend, 16, 8, time.Hour)
+	for range 3 {
+		em.Emit(sampleEvent())
+	}
+	require.NoError(t, em.Close(t.Context()))
+
+	batches, _ := backend.snapshot()
+	require.Len(t, batches, 1)
+	assert.Len(t, batches[0].Events, 3)
+	assert.Equal(t, uint64(3), em.Status().Sent)
+	assert.Zero(t, em.Status().Dropped)
+}
+
+func TestALostHostKeyIsRegisteredAgain(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			backend := newFakeBackend(t)
+			em := startEmitter(t, backend, 16, 8)
+			t.Cleanup(func() { _ = em.Close(t.Context()) })
+			waitForStart(t, backend)
+
+			backend.set(func(f *fakeBackend) { f.unregistered, f.unregisteredStatus = true, status })
+			em.Emit(sampleEvent())
+			em.Emit(sampleEvent())
+
+			require.Eventually(t, func() bool { return em.Status().Sent == 2 }, 3*time.Second, 10*time.Millisecond)
+			assert.Zero(t, em.Status().Dropped)
+		})
+	}
+}
+
+func TestCloseInterruptsAStalledRequest(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.hang = true // the registration at the start
+	em := newTestEmitter(t, backend, 16, 8, time.Hour)
+	em.Emit(sampleEvent())
+	require.Eventually(t, func() bool {
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+		return !backend.hang
+	}, 2*time.Second, time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, em.Close(ctx))
+	assert.True(t, delivered(backend, 1))
+}
+
+func TestCloseRegistersAnUnknownKey(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.unregistered = true
+	backend.registerFailures = 1
+	em := newTestEmitter(t, backend, 16, 8, time.Hour)
+	em.Emit(sampleEvent())
+	require.Eventually(t, func() bool {
+		backend.mu.Lock()
+		defer backend.mu.Unlock()
+		return backend.registerFailures == 0
+	}, 2*time.Second, time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, em.Close(ctx))
+	assert.True(t, delivered(backend, 1))
+}
+
+func TestABacklogIsSentWithoutWaitingForTheFlushInterval(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.block()
+	em := newTestEmitter(t, backend, 64, 4, time.Hour)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	for range 40 {
+		em.Emit(sampleEvent())
+	}
+	backend.release()
+
+	require.Eventually(t, func() bool { return em.Status().Sent == 40 }, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestAFullBufferIsSentWhenItIsSmallerThanABatch(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := newTestEmitter(t, backend, 4, 32, time.Hour)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	for range 4 {
+		em.Emit(sampleEvent())
+	}
+
+	require.Eventually(t, func() bool { return em.Status().Sent == 4 }, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestEventsAfterCloseCountAsDropped(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 16, 8)
+	require.NoError(t, em.Close(t.Context()))
+
+	em.Emit(sampleEvent())
+
+	assert.Equal(t, uint64(1), em.Status().Dropped)
+	assert.Equal(t, uint64(1), em.Detail().Tenants["acme"].Dropped)
+	assert.Zero(t, em.Status().QueueLength)
+}
+
+// signatureValid rebuilds the signed payload of b the way the backend does.
+func signatureValid(t *testing.T, b audit.Batch) bool {
+	t.Helper()
+	payload := strings.Join([]string{mustHash(t, b.Events), mustHash(t, b.Gaps), mustHash(t, b.Ranges), b.Epoch, b.TSHost, b.KeyID}, "\n")
+	return audit.Verify(testSigner(t).PublicKey(), audit.DomainBatch, []byte(payload), b.HostSig)
+}
+
+func assertSigned(t *testing.T, b audit.Batch) {
+	t.Helper()
+	assert.NotEmpty(t, b.TSHost)
+	assert.True(t, signatureValid(t, b))
+}
+
+func mustHash(t *testing.T, list any) string {
+	t.Helper()
+	h, err := audit.HashJSON(list)
 	require.NoError(t, err)
 	return h
 }

@@ -1,4 +1,8 @@
 {
+  "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "key_id": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+  "epoch": "99999999-9999-4999-8999-999999999999",
+  "ts_host": "2026-12-13T14:30:03.000000Z",
   "events": [
     {
       "event_id": "11111111-1111-4111-8111-111111111111",
@@ -37,10 +41,10 @@
       "ts_host": "2026-12-13T14:30:02.120000Z",
       "meta": {
         "method": "POST",
-        "path": "/v1/messages",
+        "path": "/v1/a&b<c>",
         "dest_host": "",
         "provider": "",
-        "model": "",
+        "model": "x y \"ä\\",
         "status": 0,
         "bytes": 0,
         "duration_ms": 0,
@@ -57,10 +61,17 @@
       "producer_seq": 2
     }
   ],
-  "first_seq": 1,
-  "host_sig": "WmpHlTiYu75Jo1Gk8v/PGsAYQH8OgPvpqj30btjxDTJarK410+c06AKJnDgeZrbctC91bostGK1kno4p9bxTCA==",
-  "key_id": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
-  "last_seq": 2,
-  "producer_hash": "1b745cde5e8e6389a57ea96f004dfafb98b1325e18042a7fffe4a61c8176598c",
-  "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+  "gaps": [],
+  "ranges": [
+    {
+      "tenant_id": "acme",
+      "agent_id": "app",
+      "first_seq": 1,
+      "last_seq": 2
+    }
+  ],
+  "producer_hash": "8e4bb98fe307a808438c6dc87b3c44dc0ffb653bf5becc327bed944c46a25b00",
+  "gaps_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "ranges_hash": "2ca4b77b9bea4e710b806b1ef0b22c6c666636bd9c86c1c0c0b23aee85d4e4f8",
+  "host_sig": "W3EBAPRuEGUvJ+u+aiKDvTK/wxIdFjNQYmVMuP/YS3TdMhOsLowjsyGZVBBtUd+fjHQwJ44TgM6x0WRee4BDCw=="
 }

@@ -25,6 +25,14 @@ const (
 // sending the same bytes again cannot succeed.
 var errRejected = errors.New("audit: backend rejected the request")
 
+// errDuplicate marks an answer saying the backend already has the content, for
+// example because the answer to an earlier attempt was lost.
+var errDuplicate = errors.New("audit: backend already has the content")
+
+// errUnauthorized marks an answer saying the backend does not accept the host
+// key or the API token.
+var errUnauthorized = errors.New("audit: backend did not authorize the request")
+
 // Client posts signed batches, heartbeats and key registration to the
 // audit backend. The backend API token is sent as a header and never logged.
 type Client struct {
@@ -43,7 +51,12 @@ func NewClient(backend *url.URL, apiToken string, timeout time.Duration) *Client
 		base:     backend,
 		apiToken: apiToken,
 		timeout:  timeout,
-		http:     &http.Client{Timeout: timeout},
+		http: &http.Client{
+			Timeout: timeout,
+			// A redirect is a failed send. Following it would drop the body
+			// and pass the API token on to another host.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -78,7 +91,8 @@ func (c *Client) SendHeartbeat(ctx context.Context, hb Heartbeat) error {
 }
 
 // post sends payload as JSON to path below the backend URL. A 2xx answer is
-// success. The error wraps errRejected when a retry cannot help.
+// success. The error wraps errRejected when a retry cannot help, errDuplicate or
+// errUnauthorized.
 func (c *Client) post(ctx context.Context, path string, payload any) error {
 	if c == nil || c.base == nil {
 		return fmt.Errorf("audit: backend URL is unset")
@@ -102,13 +116,16 @@ func (c *Client) post(ctx context.Context, path string, payload any) error {
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	switch code := resp.StatusCode; code {
-	case http.StatusBadRequest, http.StatusConflict,
-		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
 		return fmt.Errorf("%w: status %d", errRejected, code)
+	case http.StatusConflict:
+		return errDuplicate
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%w: status %d", errUnauthorized, code)
 	default:
 		// Everything else can recover without a change to the batch: 5xx and
-		// 429 pass, and 401, 403 and 404 point at a key or URL an operator
-		// can correct.
+		// 429 pass, and a redirect or 404 points at a URL an operator can
+		// correct.
 		if code < 200 || code >= 300 {
 			return fmt.Errorf("audit: backend returned %d", code)
 		}

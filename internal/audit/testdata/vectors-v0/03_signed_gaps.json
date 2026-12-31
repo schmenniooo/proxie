@@ -1,0 +1,21 @@
+{
+  "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "key_id": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+  "epoch": "99999999-9999-4999-8999-999999999999",
+  "ts_host": "2026-12-13T14:30:04.000000Z",
+  "events": [],
+  "gaps": [
+    {
+      "tenant_id": "acme",
+      "agent_id": "app",
+      "from_seq": 3,
+      "to_seq": 5,
+      "dropped": 3
+    }
+  ],
+  "ranges": [],
+  "producer_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "gaps_hash": "14ea7ce90b6ab2d4f14717b1f8b681cf8ff0a0ac996a3d8abccd937a70b7ad29",
+  "ranges_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "host_sig": "vNWR62Yb0nWEPWqBSI7kY+//Ej85ZEnsww3/5YrmUEVHIEcpu6MR+BQU058ttBbhzRfshVv/INEY7lGnbbeMAw=="
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,68 +49,58 @@ func TestFormatTimeUsesUTCMicroseconds(t *testing.T) {
 	assert.Equal(t, "2026-12-13T13:30:01.120000Z", audit.FormatTime(ts))
 }
 
+func TestCanonicalJSONEscapesOnlyWhatJSONRequires(t *testing.T) {
+	raw, err := audit.CanonicalJSON("a&b<c>\u2028\u2029ä\\u2028\"\n\x01")
+	require.NoError(t, err)
+	assert.Equal(t, "\"a&b<c>\u2028\u2029ä\\\\u2028\\\"\\n\\u0001\"", string(raw))
+}
+
 func TestSignAndVerifyBatchDomain(t *testing.T) {
 	s := testSigner(t)
-	payload := []byte("producer-hash\n1\n2\n" + s.KeyID())
+	payload := []byte("payload\n" + s.KeyID())
 	sig := s.Sign(audit.DomainBatch, payload)
 	assert.True(t, audit.Verify(s.PublicKey(), audit.DomainBatch, payload, sig))
 	assert.False(t, audit.Verify(s.PublicKey(), audit.DomainHeartbeat, payload, sig))
 }
 
-func TestVectorsMatchSignatureAndSequence(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "vectors-v0", "01_signed_batch.json"))
+func readVector(t *testing.T, name string, into any) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "vectors-v0", name))
 	require.NoError(t, err)
-	var vec struct {
-		SeedHex      string                `json:"seed_hex"`
-		KeyID        string                `json:"key_id"`
-		ProducerHash string                `json:"producer_hash"`
-		FirstSeq     uint64                `json:"first_seq"`
-		LastSeq      uint64                `json:"last_seq"`
-		HostSig      string                `json:"host_sig"`
-		Events       []audit.ProducerEvent `json:"events"`
+	require.NoError(t, json.Unmarshal(raw, into))
+}
+
+// The hashes and signatures in the vectors were not made with this package.
+func TestBatchVectorsMatch(t *testing.T) {
+	for _, name := range []string{"01_signed_batch.json", "03_signed_gaps.json"} {
+		t.Run(name, func(t *testing.T) {
+			var vec struct {
+				audit.Batch
+				GapsHash   string `json:"gaps_hash"`
+				RangesHash string `json:"ranges_hash"`
+			}
+			readVector(t, name, &vec)
+			signer := testSigner(t)
+
+			assert.Equal(t, vec.KeyID, signer.KeyID())
+			assert.Equal(t, vec.ProducerHash, mustHash(t, vec.Events))
+			assert.Equal(t, vec.GapsHash, mustHash(t, vec.Gaps))
+			assert.Equal(t, vec.RangesHash, mustHash(t, vec.Ranges))
+			assertSigned(t, vec.Batch)
+		})
 	}
-	require.NoError(t, json.Unmarshal(raw, &vec))
-
-	seed, err := hex.DecodeString(vec.SeedHex)
-	require.NoError(t, err)
-	signer, err := audit.NewSigner(ed25519.NewKeyFromSeed(seed))
-	require.NoError(t, err)
-
-	assert.Equal(t, vec.KeyID, signer.KeyID())
-	hash, err := audit.ProducerHash(vec.Events)
-	require.NoError(t, err)
-	assert.Equal(t, vec.ProducerHash, hash)
-	require.Len(t, vec.Events, 2)
-	assert.Equal(t, uint64(1), vec.Events[0].ProducerSeq)
-	assert.Equal(t, uint64(2), vec.Events[1].ProducerSeq)
-	assert.Equal(t, vec.FirstSeq, vec.Events[0].ProducerSeq)
-	assert.Equal(t, vec.LastSeq, vec.Events[1].ProducerSeq)
-
-	payload := []byte(vec.ProducerHash + "\n1\n2\n" + vec.KeyID)
-	assert.Equal(t, vec.HostSig, signer.Sign(audit.DomainBatch, payload))
-	assert.True(t, audit.Verify(signer.PublicKey(), audit.DomainBatch, payload, vec.HostSig))
 }
 
 func TestHeartbeatVectorMatches(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "vectors-v0", "02_signed_heartbeat.json"))
-	require.NoError(t, err)
 	var vec struct {
-		SeedHex    string `json:"seed_hex"`
-		KeyID      string `json:"key_id"`
-		BinaryHash string `json:"binary_hash"`
-		LastSeq    uint64 `json:"last_seq"`
-		TSHost     string `json:"ts_host"`
-		HostSig    string `json:"host_sig"`
+		audit.Heartbeat
+		LastSeqsHash string `json:"last_seqs_hash"`
 	}
-	require.NoError(t, json.Unmarshal(raw, &vec))
+	readVector(t, "02_signed_heartbeat.json", &vec)
+	signer := testSigner(t)
 
-	seed, err := hex.DecodeString(vec.SeedHex)
-	require.NoError(t, err)
-	signer, err := audit.NewSigner(ed25519.NewKeyFromSeed(seed))
-	require.NoError(t, err)
 	assert.Equal(t, vec.KeyID, signer.KeyID())
-
-	payload := []byte(vec.BinaryHash + "\n2\n" + vec.TSHost + "\n" + vec.KeyID)
+	assert.Equal(t, vec.LastSeqsHash, mustHash(t, vec.LastSeqs))
+	payload := []byte(strings.Join([]string{vec.BinaryHash, vec.LastSeqsHash, vec.Epoch, vec.TSHost, vec.KeyID}, "\n"))
 	assert.Equal(t, vec.HostSig, signer.Sign(audit.DomainHeartbeat, payload))
-	assert.True(t, audit.Verify(signer.PublicKey(), audit.DomainHeartbeat, payload, vec.HostSig))
 }

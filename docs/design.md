@@ -223,18 +223,33 @@ backend in signed batches. `Emit` never blocks a request.
   grants a service user access that way. The key is never logged.
 - The public key is registered at startup. A failed registration is retried
   with backoff until the backend accepts the key, or accepts a batch or
-  heartbeat signed with it.
+  heartbeat signed with it. It is registered again when the backend answers
+  `401` or `403`, or rejects both an event and a heartbeat.
+- Sequence numbers count per tenant and agent and start at 1 in every epoch, a
+  random id made at each start. Batches carry the range of each agent, and
+  heartbeats the last number of each agent.
+- Signatures are Ed25519 over `audit:<type>`, a zero byte and these fields, one
+  per line. Batch: the hashes of `events`, `gaps` and `ranges`, then `epoch`,
+  `ts_host`, `key_id`. Heartbeat: `binary_hash`, the hash of `last_seqs`, then
+  `epoch`, `ts_host`, `key_id`. A hash is the hex SHA-256 of the list as
+  canonical JSON: sorted keys, no whitespace, strings escaped as in RFC 8785.
+  An empty list is `[]`. Test vectors are in
+  `internal/audit/testdata/vectors-v0`.
 - A full buffer drops events, counts them and records a gap (tenant, agent
-  and sequence range). Gaps go out in requests of their own, one per tenant,
-  and are kept until the backend accepts them, so a rejected gap affects
-  neither events nor other tenants. Touching ranges are merged, so the
-  gap list is bounded by the buffer size plus the number of agents.
+  and sequence range). Gaps go out in requests of their own, up to 64 of one
+  tenant each, and are kept until the backend accepts them, so a rejected gap
+  affects neither events nor other tenants. Touching ranges are merged. Rejected
+  gaps of an agent are merged into one, and an agent has at most 64 pending
+  gaps; beyond that the oldest are merged. `dropped` is then smaller than the
+  range, because delivered events lie in between.
 - A failed send is retried with backoff (100ms up to 5s). If the backend
-  rejects the content of a batch (`400`, `409`, `413` or `422`) once the key
+  rejects the content of a batch (`400`, `413` or `422`) once the key
   is known, proxie halves the batch until the event at fault is alone and
   records only that event as a gap. Later events and other tenants are not
-  affected. `401`, `403` and `404` are retried, because an operator can
-  correct them.
+  affected. `409` means the backend already has an event: it is found the same
+  way and counts as sent. Redirects are not followed. They and `401`, `403` and
+  `404` are retried, because an operator can correct them.
+- Method, path and model are cut to 32, 2048 and 256 bytes.
 - A signed heartbeat goes out every `PROXIE_AUDIT_HEARTBEAT_INTERVAL`.
 
 ## Cache key
@@ -394,7 +409,7 @@ every request, so the two are separate.
 | `PROXIE_AUDIT_HOST_KEY` | The host private key itself (hex, base64 or PEM). Env only. For platforms without secret files, such as Railway | empty |
 | `PROXIE_AUDIT_REGISTER_TOKEN` | Optional one-time token for registering the host key. Env only | empty |
 | `PROXIE_AUDIT_BUFFER_SIZE` | Ring buffer capacity in events | `1024` |
-| `PROXIE_AUDIT_BATCH_SIZE` | Max events in one signed batch | `32` |
+| `PROXIE_AUDIT_BATCH_SIZE` | Max events in one signed batch. Never more than the buffer size | `32` |
 | `PROXIE_AUDIT_HEARTBEAT_INTERVAL` | Time between signed heartbeats | `15s` |
 
 Startup fails and lists every missing or invalid variable at once. Only a

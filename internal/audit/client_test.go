@@ -57,6 +57,19 @@ func TestClientRegisterPostsPublicKey(t *testing.T) {
 	assert.Equal(t, "one-time", body["register_token"])
 }
 
+func TestClientDoesNotFollowRedirects(t *testing.T) {
+	followed := false
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { followed = true }))
+	t.Cleanup(target.Close)
+	srv := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusMovedPermanently))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	require.Error(t, audit.NewClient(u, "token", 0).SendBatch(t.Context(), audit.Batch{}))
+	assert.False(t, followed, "the target would receive the API token")
+}
+
 // fakeBackend is a controllable audit ingest used by emitter tests.
 type fakeBackend struct {
 	mu      sync.Mutex
@@ -74,14 +87,25 @@ type fakeBackend struct {
 	// accepted, batches and heartbeats are rejected as from an unknown key.
 	registerFailures int
 	unregistered     bool
-	batchRequests    int
-	server           *httptest.Server
-	URL              *url.URL
+	// unregisteredStatus answers requests signed with an unknown key.
+	unregisteredStatus int
+	// failGaps answers gap reports with a server error.
+	failGaps bool
+	// maxGaps rejects a report with more gaps as too large, when set.
+	maxGaps int
+	// loseAnswers stores that many batches but answers with a server error.
+	// Events that are already stored are then a conflict.
+	loseAnswers int
+	// hang leaves the next request unanswered.
+	hang          bool
+	batchRequests int
+	server        *httptest.Server
+	URL           *url.URL
 }
 
 func newFakeBackend(t *testing.T) *fakeBackend {
 	t.Helper()
-	fb := &fakeBackend{}
+	fb := &fakeBackend{unregisteredStatus: http.StatusBadRequest}
 	fb.server = httptest.NewServer(http.HandlerFunc(fb.serve))
 	t.Cleanup(fb.server.Close)
 	u, err := url.Parse(fb.server.URL)
@@ -96,8 +120,14 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 		f.batchRequests++
 	}
 	block := f.blockCh
-	fail := f.fail
+	fail, hang := f.fail, f.hang
+	f.hang = false
 	f.mu.Unlock()
+	if hang {
+		_, _ = io.Copy(io.Discard, r.Body) // lets the server notice the client leaving
+		<-r.Context().Done()
+		return
+	}
 	if block != nil {
 		select {
 		case <-block:
@@ -121,7 +151,7 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 		f.unregistered = false
 	}
 	if f.unregistered {
-		http.Error(w, "unknown key", http.StatusBadRequest)
+		http.Error(w, "unknown key", f.unregisteredStatus)
 		return
 	}
 	if r.URL.Path == "/v1/batches" && len(f.batchStatus) > 0 {
@@ -134,6 +164,22 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 	case "/v1/batches":
 		var b audit.Batch
 		_ = json.Unmarshal(body, &b)
+		if b.Events == nil || b.Gaps == nil || b.Ranges == nil {
+			http.Error(w, "lists must be arrays", http.StatusUnprocessableEntity)
+			return
+		}
+		if len(b.Gaps) > 0 && f.failGaps {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		if f.maxGaps > 0 && len(b.Gaps) > f.maxGaps {
+			http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if slices.ContainsFunc(b.Events, f.storedLocked) {
+			http.Error(w, "duplicate", http.StatusConflict)
+			return
+		}
 		if f.rejectModel != "" && slices.ContainsFunc(b.Events, func(ev audit.ProducerEvent) bool { return ev.Meta.Model == f.rejectModel }) {
 			http.Error(w, "bad event", http.StatusBadRequest)
 			return
@@ -143,12 +189,31 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.batches = append(f.batches, b)
+		if f.loseAnswers > 0 {
+			f.loseAnswers--
+			http.Error(w, "answer lost", http.StatusGatewayTimeout)
+			return
+		}
 	case "/v1/heartbeats":
 		var h audit.Heartbeat
 		_ = json.Unmarshal(body, &h)
 		f.beats = append(f.beats, h)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// storedLocked reports whether the backend has ev already. The caller holds f.mu.
+func (f *fakeBackend) storedLocked(ev audit.ProducerEvent) bool {
+	return slices.ContainsFunc(f.batches, func(b audit.Batch) bool {
+		return slices.ContainsFunc(b.Events, func(have audit.ProducerEvent) bool { return have.EventID == ev.EventID })
+	})
+}
+
+// set changes the behavior of the running backend.
+func (f *fakeBackend) set(change func(*fakeBackend)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	change(f)
 }
 
 func (f *fakeBackend) block() {

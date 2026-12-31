@@ -436,8 +436,23 @@ func (v *validator) audit(c *Config) {
 	if c.Audit.HostKey == "" && c.Audit.HostKeyFile == "" {
 		c.Audit.HostKeyCredential = audit.HasHostKeyCredential(v.vars["CREDENTIALS_DIRECTORY"])
 	}
-	if c.Audit.HostKey == "" && c.Audit.HostKeyFile == "" && !c.Audit.HostKeyCredential {
-		v.fail("PROXIE_AUDIT_HOST_KEY", "required when audit is enabled (or set --audit-host-key-file, or the systemd credential audit-host-key)")
+	// Only a check: serve loads the key again. The errors never contain it.
+	const hostKey = "PROXIE_AUDIT_HOST_KEY"
+	switch {
+	case c.Audit.HostKeyFile != "":
+		if _, err := audit.LoadHostKey(c.Audit.HostKeyFile, ""); err != nil {
+			v.fail(label("Audit.HostKeyFile"), "%v", err)
+		}
+	case c.Audit.HostKey != "":
+		if _, err := audit.LoadHostKey("", c.Audit.HostKey); err != nil {
+			v.fail(hostKey, "%v", err)
+		}
+	case c.Audit.HostKeyCredential:
+		if _, err := audit.LoadHostKeyCredential(v.vars["CREDENTIALS_DIRECTORY"]); err != nil {
+			v.fail("systemd credential audit-host-key", "%v", err)
+		}
+	default:
+		v.fail(hostKey, "required when audit is enabled (or set --audit-host-key-file, or the systemd credential audit-host-key)")
 	}
 	if c.Audit.BackendAPIToken == "" {
 		return

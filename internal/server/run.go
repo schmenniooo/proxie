@@ -7,12 +7,16 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 )
 
 // readHeaderTimeout bounds how long a client may take to send request
 // headers, which protects against slowloris style connections.
 const readHeaderTimeout = 10 * time.Second
+
+// handlerPoll is how often RunAll checks whether cut off handlers finished.
+const handlerPoll = 5 * time.Millisecond
 
 // Endpoint is one listener and the handler served on it.
 type Endpoint struct {
@@ -63,12 +67,14 @@ func Run(ctx context.Context, ln net.Listener, handler http.Handler, logger *slo
 //
 // drains run after the servers stopped, for work that requests leave behind.
 // They share shutdownTimeout with the requests: a fifth of it is reserved for
-// them, plus whatever the requests did not use.
+// them, plus whatever the requests did not use. Handlers whose connection was
+// cut get up to half of that fifth to finish before the drains start.
 func RunAll(ctx context.Context, endpoints []Endpoint, logger *slog.Logger, shutdownTimeout time.Duration, drains ...func(context.Context)) error {
 	servers := make([]*http.Server, len(endpoints))
 	serveErr := make(chan error, len(endpoints))
+	var running atomic.Int64
 	for i, ep := range endpoints {
-		srv := newHTTPServer(ep.Handler, logger)
+		srv := newHTTPServer(countRunning(ep.Handler, &running), logger)
 		servers[i] = srv
 		go func() { serveErr <- srv.Serve(ep.Listener) }()
 	}
@@ -107,6 +113,12 @@ func RunAll(ctx context.Context, endpoints []Endpoint, logger *slog.Logger, shut
 	for pending > 0 {
 		collect(<-serveErr)
 	}
+	if len(drains) > 0 {
+		// srv.Close cuts connections but does not wait for their handlers.
+		for end := time.Now().Add(shutdownTimeout / 10); running.Load() > 0 && time.Now().Before(end); {
+			time.Sleep(handlerPoll)
+		}
+	}
 	for _, drain := range drains {
 		drain(shutdownCtx)
 	}
@@ -117,4 +129,13 @@ func RunAll(ctx context.Context, endpoints []Endpoint, logger *slog.Logger, shut
 		return fmt.Errorf("serve: %w", errors.Join(failed...))
 	}
 	return nil
+}
+
+// countRunning keeps the number of requests that next is serving in running.
+func countRunning(next http.Handler, running *atomic.Int64) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		running.Add(1)
+		defer running.Add(-1)
+		next.ServeHTTP(w, r)
+	})
 }

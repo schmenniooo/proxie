@@ -110,11 +110,7 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 			buf.WriteString("false")
 		}
 	case string:
-		enc, err := json.Marshal(x)
-		if err != nil {
-			return err
-		}
-		buf.Write(enc)
+		writeCanonicalString(buf, x)
 	case json.Number:
 		buf.WriteString(x.String())
 	case float64:
@@ -141,11 +137,7 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			enc, err := json.Marshal(k)
-			if err != nil {
-				return err
-			}
-			buf.Write(enc)
+			writeCanonicalString(buf, k)
 			buf.WriteByte(':')
 			if err := writeCanonical(buf, x[k]); err != nil {
 				return err
@@ -158,10 +150,41 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 	return nil
 }
 
-// ProducerHash is the spec v0 batch hash: SHA-256 of the canonical JSON
-// array of producer events, hex encoded.
-func ProducerHash(events []ProducerEvent) (string, error) {
-	raw, err := CanonicalJSON(events)
+// writeCanonicalString writes s as RFC 8785 does: only quotes, backslashes and
+// control characters are escaped. json.Marshal also escapes &, <, > and the
+// line separators U+2028 and U+2029, which encoders in other languages do not.
+func writeCanonicalString(buf *bytes.Buffer, s string) {
+	buf.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"', '\\':
+			buf.WriteByte('\\')
+			buf.WriteRune(r)
+		case '\b':
+			buf.WriteString(`\b`)
+		case '\t':
+			buf.WriteString(`\t`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\f':
+			buf.WriteString(`\f`)
+		case '\r':
+			buf.WriteString(`\r`)
+		default:
+			if r < ' ' {
+				fmt.Fprintf(buf, `\u%04x`, r)
+			} else {
+				buf.WriteRune(r)
+			}
+		}
+	}
+	buf.WriteByte('"')
+}
+
+// HashJSON is the spec v0 hash of a list in a signed message: SHA-256 of its
+// canonical JSON, hex encoded.
+func HashJSON(v any) (string, error) {
+	raw, err := CanonicalJSON(v)
 	if err != nil {
 		return "", err
 	}
@@ -169,20 +192,7 @@ func ProducerHash(events []ProducerEvent) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func batchSignPayload(producerHash string, first, last uint64, keyID string) []byte {
-	return []byte(strings.Join([]string{
-		producerHash,
-		strconv.FormatUint(first, 10),
-		strconv.FormatUint(last, 10),
-		keyID,
-	}, "\n"))
-}
-
-func heartbeatSignPayload(binaryHash string, lastSeq uint64, ts, keyID string) []byte {
-	return []byte(strings.Join([]string{
-		binaryHash,
-		strconv.FormatUint(lastSeq, 10),
-		ts,
-		keyID,
-	}, "\n"))
+// signPayload joins the signed fields of a message, one per line.
+func signPayload(fields ...string) []byte {
+	return []byte(strings.Join(fields, "\n"))
 }

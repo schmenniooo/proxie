@@ -1,8 +1,21 @@
 {
-  "binary_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  "host_sig": "QKqKQQ6axC65V/Cc8YhFqC67llxckWBld1OsPOstV1S8AxBCstK3Dp0fDvEsGoxSKA0vBnjbpEGKNsn103lsDw==",
-  "key_id": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
-  "last_seq": 2,
   "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
-  "ts_host": "2026-12-13T14:30:15.000000Z"
+  "key_id": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+  "epoch": "99999999-9999-4999-8999-999999999999",
+  "binary_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "last_seqs": [
+    {
+      "tenant_id": "acme",
+      "agent_id": "app",
+      "last_seq": 5
+    },
+    {
+      "tenant_id": "zeta",
+      "agent_id": "app",
+      "last_seq": 1
+    }
+  ],
+  "last_seqs_hash": "90e69a3fbf7fbb19ee35c43e0f7f35279ba07b1e62d3c39636cc148805793a12",
+  "ts_host": "2026-12-13T14:30:15.000000Z",
+  "host_sig": "XMHIq8ApmdNVvMNpW6oFRkJ2ksz8qm+qJqzv8NBV9Ae6BSVpg21RTW6Em6HAwLFKh6L23iYlQ4/stAq+Cw0WDw=="
 }

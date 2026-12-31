@@ -36,10 +36,16 @@ func LoadHostKey(file, envValue string) (ed25519.PrivateKey, error) {
 		return parseHostKey([]byte(envValue))
 	default:
 		if dir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); dir != "" {
-			return loadHostKeyFile(filepath.Join(dir, credHostKey), credForbidden)
+			return LoadHostKeyCredential(dir)
 		}
 		return nil, fmt.Errorf("audit: host key is required")
 	}
+}
+
+// LoadHostKeyCredential reads the host key from dir, the CREDENTIALS_DIRECTORY
+// of a systemd service.
+func LoadHostKeyCredential(dir string) (ed25519.PrivateKey, error) {
+	return loadHostKeyFile(filepath.Join(strings.TrimSpace(dir), credHostKey), credForbidden)
 }
 
 func loadHostKeyFile(path string, forbidden os.FileMode) (ed25519.PrivateKey, error) {

@@ -292,12 +292,36 @@ func TestLoadAuditAcceptsHostKeyFromSystemdCredential(t *testing.T) {
 	assert.Contains(t, err.Error(), "PROXIE_AUDIT_HOST_KEY: required when audit is enabled")
 
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "audit-host-key"), []byte("seed-secret"), 0o600))
+	_, err = load(t, env(dir), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "host key is invalid")
+	assert.NotContains(t, err.Error(), "seed-secret")
+
+	const seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "audit-host-key"), []byte(seed), 0o600))
 	cfg, err := load(t, env(dir), nil)
 	require.NoError(t, err)
 	var buf bytes.Buffer
 	require.NoError(t, cfg.WriteMaskedJSON(&buf))
 	assert.Contains(t, buf.String(), `"audit_host_key_set": true`)
-	assert.NotContains(t, buf.String(), "seed-secret")
+	assert.NotContains(t, buf.String(), seed)
+}
+
+func TestLoadReportsAnUnusableHostKeyWithTheOtherErrors(t *testing.T) {
+	readable := filepath.Join(t.TempDir(), "host.key")
+	require.NoError(t, os.WriteFile(readable, []byte("filesecret"), 0o644))
+	for name, tc := range map[string]struct{ env, value, want string }{
+		"cut short":     {"PROXIE_AUDIT_HOST_KEY", "9d61b19d", "PROXIE_AUDIT_HOST_KEY: audit: host key is invalid"},
+		"readable file": {"PROXIE_AUDIT_HOST_KEY_FILE", readable, "($PROXIE_AUDIT_HOST_KEY_FILE): audit: host key file permissions must be 0600"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(t, map[string]string{"PROXIE_AUDIT_ENABLED": "true", tc.env: tc.value}, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.Contains(t, err.Error(), "PROXIE_AUDIT_BACKEND_API_TOKEN: required")
+			assert.NotContains(t, err.Error(), "9d61b19d")
+		})
+	}
 }
 
 func TestLoadAuditEnabledSkipsEnvTenants(t *testing.T) {

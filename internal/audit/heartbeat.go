@@ -9,12 +9,21 @@ import (
 )
 
 // Heartbeat is the signed liveness message sent about every 15 seconds.
+// Epoch names the emitter run that numbered the events in LastSeqs.
 type Heartbeat struct {
-	BinaryHash string `json:"binary_hash"`
-	KeyID      string `json:"key_id"`
-	LastSeq    uint64 `json:"last_seq"`
-	TSHost     string `json:"ts_host"`
-	HostSig    string `json:"host_sig"`
+	BinaryHash string    `json:"binary_hash"`
+	KeyID      string    `json:"key_id"`
+	Epoch      string    `json:"epoch"`
+	LastSeqs   []LastSeq `json:"last_seqs"`
+	TSHost     string    `json:"ts_host"`
+	HostSig    string    `json:"host_sig"`
+}
+
+// LastSeq is the last sequence number assigned to one tenant and agent.
+type LastSeq struct {
+	TenantID string `json:"tenant_id"`
+	AgentID  string `json:"agent_id"`
+	Seq      uint64 `json:"last_seq"`
 }
 
 // BinaryHash returns the hex SHA-256 of the running executable.
@@ -40,13 +49,19 @@ func HashFile(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (s *Signer) signHeartbeat(binaryHash string, lastSeq uint64, ts string) Heartbeat {
-	hb := Heartbeat{
+// signHeartbeat signs the binary hash, the hash of lastSeqs, the epoch, the
+// time and the key id.
+func (s *Signer) signHeartbeat(binaryHash, epoch string, lastSeqs []LastSeq, ts string) (Heartbeat, error) {
+	hash, err := HashJSON(lastSeqs)
+	if err != nil {
+		return Heartbeat{}, err
+	}
+	return Heartbeat{
 		BinaryHash: binaryHash,
 		KeyID:      s.keyID,
-		LastSeq:    lastSeq,
+		Epoch:      epoch,
+		LastSeqs:   lastSeqs,
 		TSHost:     ts,
-	}
-	hb.HostSig = s.Sign(DomainHeartbeat, heartbeatSignPayload(binaryHash, lastSeq, ts, s.keyID))
-	return hb
+		HostSig:    s.Sign(DomainHeartbeat, signPayload(binaryHash, hash, epoch, ts, s.keyID)),
+	}, nil
 }

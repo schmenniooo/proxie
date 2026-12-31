@@ -6,8 +6,16 @@ import (
 	"sync"
 )
 
-// Gap is a contiguous range of producer sequence numbers that were dropped
-// because the ring buffer was full.
+const (
+	// maxGapsPerRequest limits the size of one gap report.
+	maxGapsPerRequest = 64
+	// maxGapsPerChain limits the pending gaps of one tenant and agent.
+	maxGapsPerChain = 64
+)
+
+// Gap is a range of producer sequence numbers with events that were dropped,
+// because the ring buffer was full or the backend rejected them. Dropped is
+// smaller than the range when gaps were merged across delivered events.
 type Gap struct {
 	TenantID string `json:"tenant_id"`
 	AgentID  string `json:"agent_id"`
@@ -40,31 +48,54 @@ type ringBuffer struct {
 type chain struct{ tenant, agent string }
 
 // gapSet holds the gaps of each chain in sequence order. Touching ranges
-// are merged, so two gaps of a chain always have an event between them that
-// is still queued or in flight. That bounds the set by the buffer capacity
-// plus the number of chains, however long an outage lasts.
+// are merged, and so are the two oldest gaps of a chain that has more than
+// maxGapsPerChain. That bounds the set however long an outage lasts.
 type gapSet map[chain][]Gap
 
-// add inserts g at its place in the chain and merges it with a gap that ends
-// right before it or starts right after it.
+// add inserts g at its place in the chain and merges it with every gap it
+// touches or overlaps.
 func (s gapSet) add(g Gap) {
 	key := chain{g.TenantID, g.AgentID}
 	list := s[key]
 	i, _ := slices.BinarySearchFunc(list, g.FromSeq, func(have Gap, from uint64) int {
 		return cmp.Compare(have.FromSeq, from)
 	})
-	if i < len(list) && g.ToSeq+1 == list[i].FromSeq {
-		g.ToSeq = list[i].ToSeq
-		g.Dropped += list[i].Dropped
+	if i > 0 && list[i-1].ToSeq+1 >= g.FromSeq {
+		i--
+		g = list[i].merge(g)
 		list = slices.Delete(list, i, i+1)
 	}
-	if i > 0 && list[i-1].ToSeq+1 == g.FromSeq {
-		list[i-1].ToSeq = g.ToSeq
-		list[i-1].Dropped += g.Dropped
-	} else {
-		list = slices.Insert(list, i, g)
+	for i < len(list) && g.ToSeq+1 >= list[i].FromSeq {
+		g = g.merge(list[i])
+		list = slices.Delete(list, i, i+1)
+	}
+	list = slices.Insert(list, i, g)
+	if len(list) > maxGapsPerChain {
+		list[1] = list[0].merge(list[1])
+		list = slices.Delete(list, 0, 1)
 	}
 	s[key] = list
+}
+
+// merge returns one gap that spans g and the later gap next.
+func (g Gap) merge(next Gap) Gap {
+	g.ToSeq = max(g.ToSeq, next.ToSeq)
+	g.Dropped += next.Dropped
+	return g
+}
+
+// mergeByAgent merges the gaps of each tenant and agent into one. gaps are
+// ordered as by list.
+func mergeByAgent(gaps []Gap) []Gap {
+	var out []Gap
+	for _, g := range gaps {
+		if n := len(out); n > 0 && out[n-1].TenantID == g.TenantID && out[n-1].AgentID == g.AgentID {
+			out[n-1] = out[n-1].merge(g)
+			continue
+		}
+		out = append(out, g)
+	}
+	return out
 }
 
 // addAll adds every gap of other.
@@ -136,13 +167,14 @@ func (r *ringBuffer) dropIncoming(ev ProducerEvent) {
 	r.dropped++
 }
 
-// push stores ev. When the buffer is full the oldest event is dropped.
-func (r *ringBuffer) push(ev ProducerEvent) (dropped bool) {
+// push stores ev. When the buffer is full the oldest event is dropped and
+// returned with true.
+func (r *ringBuffer) push(ev ProducerEvent) (evicted ProducerEvent, dropped bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.count == len(r.items) {
-		old := r.items[r.head]
-		r.recordGapLocked(old)
+		evicted = r.items[r.head]
+		r.recordGapLocked(evicted)
 		r.head = (r.head + 1) % len(r.items)
 		r.count--
 		r.dropped++
@@ -151,7 +183,7 @@ func (r *ringBuffer) push(ev ProducerEvent) (dropped bool) {
 	idx := (r.head + r.count) % len(r.items)
 	r.items[idx] = ev
 	r.count++
-	return dropped
+	return evicted, dropped
 }
 
 // recordGapLocked records ev as lost. The caller holds r.mu.
