@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/schmenniooo/proxie/internal/audit"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/proxy"
@@ -76,8 +78,9 @@ func (p *PassThrough) RoundTrip(ctx context.Context, tenant config.Tenant, r *ht
 
 // proxyHandler serves the request from the cache or the tenant's upstream
 // and copies the response back. Upstream failures become 502, upstream
-// timeouts 504. Errors are logged without the URL, headers or body.
-func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64, m *Metrics, builtIns map[string]*url.URL) gin.HandlerFunc {
+// timeouts 504. Errors are logged without the URL, headers or body. With audit
+// on, it adds what it learns about the request to the fields of its event.
+func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64, m *Metrics, emitter audit.Emitter, builtIns map[string]*url.URL) gin.HandlerFunc {
 	if builtIns == nil {
 		builtIns = defaultBuiltInUpstreams
 	}
@@ -104,6 +107,7 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 		body, err := proxy.ReadBody(c.Request, maxRequestBytes)
 		if err != nil {
 			failed = true
+			setErrorClass(c, audit.ErrorInvalidRequest)
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "could not read request body"})
 			return
 		}
@@ -111,7 +115,16 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 		prefix := matchedPrefix(c.Request.URL.Path)
 		routed := tenant
 		routed.UpstreamURL = resolveUpstream(tenant, prefix, builtIns)
-		res, err := trips.RoundTrip(ctx, routed, withoutPrefix(c.Request, prefix), body.Bytes, body.Oversize)
+		tripCtx := ctx
+		if f, ok := auditFields(c); ok {
+			f.DestHost = audit.DestHost(routed.UpstreamURL)
+			f.Provider = audit.Provider(f.Path, f.DestHost)
+			f.Model = audit.ModelFromBody(body.Bytes, body.Oversize)
+			f.Oversize = body.Oversize
+			// A copy: the call may end after this request did.
+			tripCtx = cache.OnAbandoned(ctx, abandonedCall(logger, emitter, *f)) //nolint:bodyclose // the replayed body is in memory
+		}
+		res, err := trips.RoundTrip(tripCtx, routed, withoutPrefix(c.Request, prefix), body.Bytes, body.Oversize)
 		status = res.Status
 		if res.Status != "" {
 			c.Header(cache.Header, res.Status)
@@ -119,6 +132,7 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 		if err != nil {
 			failed = true
 			c.Set(usageKey, usage.NoBody())
+			setErrorClass(c, errorClass(ctx, err))
 			switch {
 			case errors.Is(err, proxy.ErrInvalidPath):
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid request path"})
@@ -145,6 +159,10 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 			u := counted.Usage()
 			u.Repeated = repeated
 			c.Set(usageKey, u)
+			if u.Incomplete && ctx.Err() != nil {
+				// Cancelling the upstream request can look like a clean end.
+				setErrorClass(c, audit.ErrorCanceled)
+			}
 		}()
 		// WriteResponse closes the body too; closing twice is harmless and
 		// keeps the release visible here. The close after a full read is
@@ -153,6 +171,7 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 
 		if err := proxy.WriteResponse(c.Writer, res.Response); err != nil {
 			failed = true
+			setErrorClass(c, errorClass(ctx, err))
 			logUpstreamError(c, logger, tenant.Name, err)
 			// The status is already sent: cut the connection so the caller
 			// sees a broken response instead of a truncated one that looks
@@ -163,6 +182,34 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 		// now, or Gin replaces an empty upstream 404 with its own NoRoute
 		// body.
 		c.Writer.WriteHeaderNow()
+	}
+}
+
+// errorClass returns the audit class of an error from the upstream or from
+// copying its response. A caller that is gone wins over what its leaving
+// broke, except for a path that was never sent.
+func errorClass(ctx context.Context, err error) string {
+	if ctx.Err() != nil && !errors.Is(err, proxy.ErrInvalidPath) {
+		return audit.ErrorCanceled
+	}
+	return audit.ErrorClass(err)
+}
+
+// abandonedCall returns the function that records a provider call whose
+// callers all left. f describes the request that started the call; the event
+// is attributed to it.
+func abandonedCall(logger *slog.Logger, emitter audit.Emitter, f audit.Fields) func(*http.Response) {
+	return func(resp *http.Response) {
+		body := usage.Wrap(context.Background(), resp.Body, resp.Header.Get("Content-Type"))
+		_, _ = io.Copy(io.Discard, body)
+		u := body.Usage()
+		f.Type = audit.TypeUpstreamCall
+		f.Status = resp.StatusCode
+		f.Bytes = u.Bytes
+		f.Cache = resp.Header.Get(cache.Header)
+		f.Duration = time.Since(f.Time)
+		f.Tokens = tokenUsage(u)
+		emitEvent(logger, emitter, f)
 	}
 }
 

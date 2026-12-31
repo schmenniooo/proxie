@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -573,4 +575,159 @@ func TestLayerCoalescedOversizeResponseIsSharedAndNotStored(t *testing.T) {
 type resultTrip struct {
 	trip trip
 	err  error
+}
+
+// abandonedBodies collects what OnAbandoned reports, per starter.
+type abandonedBodies struct {
+	mu  sync.Mutex
+	got []string
+}
+
+func (a *abandonedBodies) watch(ctx context.Context, name string) context.Context {
+	return cache.OnAbandoned(ctx, func(resp *http.Response) {
+		b, _ := io.ReadAll(resp.Body)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.got = append(a.got, name+":"+string(b))
+	})
+}
+
+func (a *abandonedBodies) all() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.got...)
+}
+
+func TestLayerReportsAbandonedCallOnceToItsStarter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		block := make(chan struct{})
+		release := releaseOnce(block)
+		defer release()
+		l := newLayer(newMapCache(), &fakeFwd{body: "spent", block: block}, cache.LayerOptions{})
+		ten := acme(t, "https://api.anthropic.com")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var abandoned abandonedBodies
+		join := func(name string) {
+			go func() {
+				_, _ = doTrip(abandoned.watch(ctx, name), l, ten, http.MethodPost, "/v1/messages", `{"m":"x"}`, nil, false)
+			}()
+			synctest.Wait()
+		}
+
+		join("starter")
+		join("second")
+		cancel()
+		synctest.Wait()
+		assert.Empty(t, abandoned.all(), "the call is still running")
+		release()
+		synctest.Wait()
+
+		assert.Equal(t, []string{"starter:spent"}, abandoned.all())
+	})
+}
+
+func TestLayerDoesNotReportCallThatACallerReceived(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		block := make(chan struct{})
+		release := releaseOnce(block)
+		defer release()
+		l := newLayer(newMapCache(), &fakeFwd{body: "spent", block: block}, cache.LayerOptions{})
+		ten := acme(t, "https://api.anthropic.com")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var abandoned abandonedBodies
+		go func() {
+			_, _ = doTrip(abandoned.watch(ctx, "starter"), l, ten, http.MethodPost, "/v1/messages", `{"m":"x"}`, nil, false)
+		}()
+		synctest.Wait()
+		got := make(chan trip, 1)
+		go func() {
+			tr, _ := doTrip(abandoned.watch(context.Background(), "stayer"), l, ten, http.MethodPost, "/v1/messages", `{"m":"x"}`, nil, false)
+			got <- tr
+		}()
+		synctest.Wait()
+
+		cancel()
+		synctest.Wait()
+		release()
+		synctest.Wait()
+
+		tr := <-got
+		assert.Equal(t, "spent", tr.body)
+		assert.False(t, tr.shared, "the caller who stayed counts the call")
+		assert.Empty(t, abandoned.all())
+	})
+}
+
+func TestLayerCallIsCountedOnceWhenCallersLeaveAsItEnds(t *testing.T) {
+	// Leaving and finishing race on purpose: exactly one side counts the call.
+	for range 200 {
+		synctest.Test(t, func(t *testing.T) {
+			block := make(chan struct{})
+			fwd := &fakeFwd{body: "spent", block: block}
+			l := newLayer(newMapCache(), fwd, cache.LayerOptions{})
+			ten := acme(t, "https://api.anthropic.com")
+			ctx, cancel := context.WithCancel(context.Background())
+			counted := make(chan string, 8)
+			watched := cache.OnAbandoned(ctx, func(*http.Response) { counted <- "abandoned" })
+			for range 3 {
+				go func() {
+					tr, err := doTrip(watched, l, ten, http.MethodPost, "/v1/messages", `{"m":"x"}`, nil, false)
+					if err == nil && !tr.shared {
+						counted <- "received"
+					}
+				}()
+			}
+			synctest.Wait()
+			require.Equal(t, 1, fwd.callCount())
+
+			go close(block)
+			go cancel()
+			synctest.Wait()
+
+			assert.Len(t, counted, 1)
+		})
+	}
+}
+
+// closeSignal reports when a body is closed.
+type closeSignal struct {
+	io.Reader
+	closed *atomic.Bool
+}
+
+func (c closeSignal) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func TestLayerClosesStreamThatNobodyTakes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		block := make(chan struct{})
+		release := releaseOnce(block)
+		defer release()
+		var closed atomic.Bool
+		l := newLayer(newMapCache(), &fakeFwd{
+			header: http.Header{"Content-Type": {"text/event-stream"}},
+			block:  block,
+			reader: func() io.ReadCloser { return closeSignal{strings.NewReader("data: x\n\n"), &closed} },
+		}, cache.LayerOptions{})
+		ten := acme(t, "https://api.anthropic.com")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var abandoned abandonedBodies
+		go func() {
+			_, _ = doTrip(abandoned.watch(ctx, "starter"), l, ten, http.MethodPost, "/v1/messages", `{}`, nil, false)
+		}()
+		synctest.Wait()
+
+		cancel()
+		synctest.Wait()
+		release()
+		synctest.Wait()
+
+		assert.True(t, closed.Load(), "the live upstream response must not leak")
+		assert.Empty(t, abandoned.all(), "its counts are unknown")
+	})
 }

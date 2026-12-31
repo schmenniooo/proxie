@@ -33,7 +33,7 @@ func TestNewEventSetsProxySourceAndWhitelistFields(t *testing.T) {
 		Cache:      "MISS",
 		Oversize:   false,
 		ErrorClass: "",
-		Tokens:     audit.TokenUsage{Input: 3, Output: 5, Total: 8},
+		Tokens:     audit.TokenUsage{Input: 3, Output: 5, Total: 8, Incomplete: true, Reported: true, Repeated: true},
 	})
 
 	assert.Equal(t, audit.SourceProxy, ev.Source)
@@ -51,7 +51,7 @@ func TestNewEventSetsProxySourceAndWhitelistFields(t *testing.T) {
 	assert.Equal(t, "MISS", ev.Meta.Cache)
 	assert.False(t, ev.Meta.Oversize)
 	assert.Empty(t, ev.Meta.ErrorClass)
-	assert.Equal(t, audit.TokenUsage{Input: 3, Output: 5, Total: 8}, ev.Meta.Tokens)
+	assert.Equal(t, audit.TokenUsage{Input: 3, Output: 5, Total: 8, Incomplete: true, Reported: true, Repeated: true}, ev.Meta.Tokens)
 	assert.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, ev.EventID)
 	assert.Equal(t, "2026-12-27T14:04:05.123456Z", ev.TSHost)
 }
@@ -112,6 +112,17 @@ func TestSerializedEventOmitsPromptsHeadersKeysAndQuery(t *testing.T) {
 		"method", "path", "dest_host", "provider", "model", "status", "bytes",
 		"duration_ms", "cache", "oversize", "error_class", "tokens",
 	}, keys(meta))
+}
+
+func TestNewEventKeepsTheGivenType(t *testing.T) {
+	assert.Equal(t, audit.TypeUpstreamCall, audit.NewEvent(audit.Fields{Type: audit.TypeUpstreamCall}).Type)
+}
+
+func TestSerializedTokensSayWhetherTheyCount(t *testing.T) {
+	raw, err := audit.NewEvent(audit.Fields{Tokens: audit.TokenUsage{Total: 8, Reported: true, Repeated: true}}).Marshal()
+	require.NoError(t, err)
+
+	assert.Contains(t, string(raw), `"tokens":{"input":0,"output":0,"total":8,"incomplete":false,"reported":true,"repeated":true}`)
 }
 
 func TestNewEventLimitsCallerControlledStrings(t *testing.T) {

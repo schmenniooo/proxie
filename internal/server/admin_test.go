@@ -401,7 +401,7 @@ func newAdminWithStore(t *testing.T, logger *slog.Logger) (*gin.Engine, *tenants
 		MaxEntryBytes: defaultMaxEntryBytes,
 		KeyHeaders:    config.DefaultKeyHeaders,
 	})
-	return admin, dir, server.New(logger, dir, trips, 10, server.NewMetrics())
+	return admin, dir, server.New(logger, dir, trips, 10, server.NewMetrics(), nil)
 }
 
 func adminJSON(t *testing.T, engine *gin.Engine, method, target, body string) *httptest.ResponseRecorder {

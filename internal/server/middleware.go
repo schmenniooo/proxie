@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/schmenniooo/proxie/internal/audit"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
@@ -23,6 +24,9 @@ const identityKey = "proxie.identity"
 
 // usageKey is the Gin context key of the response's token and byte counts.
 const usageKey = "proxie.usage"
+
+// auditKey is the Gin context key of the *audit.Fields of the request's event.
+const auditKey = "proxie.audit"
 
 // accessLog logs one line per request. It logs the path only: query strings
 // can carry provider keys (for example ?key=), and headers and bodies carry
@@ -123,6 +127,83 @@ func requireProxieKey(callers CallerResolver) gin.HandlerFunc {
 		c.Set(tenantKey, t)
 		c.Set(identityKey, id)
 		c.Next()
+	}
+}
+
+// auditMiddleware emits one event per authenticated request. A request without
+// an identity has no tenant to attribute it to, so it produces none; the
+// access log still has it. The event is emitted in a defer, because the
+// handler cuts a broken response with a panic.
+func auditMiddleware(logger *slog.Logger, emitter audit.Emitter) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, ok := IdentityFrom(c)
+		if !ok {
+			c.Next()
+			return
+		}
+		f := &audit.Fields{
+			TenantID: id.TenantID,
+			AgentID:  id.AgentID,
+			Time:     time.Now(),
+			Method:   c.Request.Method,
+			Path:     c.Request.URL.Path,
+		}
+		c.Set(auditKey, f)
+		returned := false
+		defer func() {
+			f.Status = c.Writer.Status()
+			if !returned && !c.Writer.Written() && f.ErrorClass == "" {
+				// An unexpected panic: recovery answers it after this.
+				f.Status = http.StatusInternalServerError
+			}
+			f.Bytes = int64(max(c.Writer.Size(), 0))
+			f.Cache = c.Writer.Header().Get(cache.Header)
+			f.Duration = time.Since(f.Time)
+			if u, ok := UsageFrom(c); ok {
+				f.Tokens = tokenUsage(u)
+			}
+			emitEvent(logger, emitter, *f)
+		}()
+		c.Next()
+		returned = true
+	}
+}
+
+// emitEvent builds and emits an event. Audit fails open: a panic in it is
+// logged and does not reach the request.
+func emitEvent(logger *slog.Logger, emitter audit.Emitter, f audit.Fields) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			logger.Error("audit event lost", slog.String("error", fmt.Sprint(rec)))
+		}
+	}()
+	emitter.Emit(audit.NewEvent(f))
+}
+
+// tokenUsage converts the counts of a response to their event form.
+func tokenUsage(u usage.Usage) audit.TokenUsage {
+	return audit.TokenUsage{
+		Input:      int(u.InputTokens),
+		Output:     int(u.OutputTokens),
+		Total:      int(u.TotalTokens),
+		Incomplete: u.Incomplete,
+		Reported:   u.Reported,
+		Repeated:   u.Repeated,
+	}
+}
+
+// auditFields returns the event fields of the request. ok is false when audit
+// is off.
+func auditFields(c *gin.Context) (f *audit.Fields, ok bool) {
+	v, _ := c.Get(auditKey)
+	f, ok = v.(*audit.Fields)
+	return f, ok
+}
+
+// setErrorClass records why the request failed. The first reason is kept.
+func setErrorClass(c *gin.Context, class string) {
+	if f, ok := auditFields(c); ok && f.ErrorClass == "" {
+		f.ErrorClass = class
 	}
 }
 

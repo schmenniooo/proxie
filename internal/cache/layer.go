@@ -14,7 +14,6 @@ import (
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/keygen"
 	"github.com/schmenniooo/proxie/internal/proxy"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -58,7 +57,7 @@ type LayerOptions struct {
 // forwarded.
 //
 // A Layer must not be copied after it is first used: flights holds the
-// in-process singleflight group.
+// calls that are running in this process.
 type Layer struct {
 	cache         Cache
 	fwd           Forwarder
@@ -67,7 +66,8 @@ type Layer struct {
 	keyHeaders    []string
 	ignoreFields  []string
 	logger        *slog.Logger
-	flights       singleflight.Group
+	mu            sync.Mutex
+	flights       map[string]*flight
 }
 
 // Outcome is one trip through the Layer. Response is nil when the error is
@@ -93,6 +93,7 @@ func NewLayer(logger *slog.Logger, c Cache, fwd Forwarder, opts LayerOptions) *L
 		keyHeaders:    opts.KeyHeaders,
 		ignoreFields:  opts.IgnoreFields,
 		logger:        logger,
+		flights:       map[string]*flight{},
 	}
 }
 

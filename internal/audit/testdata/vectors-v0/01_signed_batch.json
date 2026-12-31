@@ -27,7 +27,9 @@
           "input": 0,
           "output": 0,
           "total": 0,
-          "incomplete": false
+          "incomplete": false,
+          "reported": false,
+          "repeated": false
         }
       },
       "producer_seq": 1
@@ -52,10 +54,12 @@
         "oversize": false,
         "error_class": "",
         "tokens": {
-          "input": 0,
-          "output": 0,
-          "total": 0,
-          "incomplete": false
+          "input": 3,
+          "output": 4,
+          "total": 7,
+          "incomplete": false,
+          "reported": true,
+          "repeated": true
         }
       },
       "producer_seq": 2
@@ -70,8 +74,8 @@
       "last_seq": 2
     }
   ],
-  "producer_hash": "8e4bb98fe307a808438c6dc87b3c44dc0ffb653bf5becc327bed944c46a25b00",
+  "producer_hash": "31a151b8ab24a2c8e6834a588a461fac93be99b1bf7cd2865062456b1ef79a3b",
   "gaps_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
   "ranges_hash": "2ca4b77b9bea4e710b806b1ef0b22c6c666636bd9c86c1c0c0b23aee85d4e4f8",
-  "host_sig": "W3EBAPRuEGUvJ+u+aiKDvTK/wxIdFjNQYmVMuP/YS3TdMhOsLowjsyGZVBBtUd+fjHQwJ44TgM6x0WRee4BDCw=="
+  "host_sig": "mwD3ZOjMH4hrL3isL1wKTCmP5Ofnxey6Cs6xyil5gtlkoDFMJeW0V1JGV1KTWDfR14/fXxpCmgCyYfP5JwwcBA=="
 }

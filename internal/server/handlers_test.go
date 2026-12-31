@@ -890,7 +890,7 @@ func newTripServer(t *testing.T, trips server.RoundTripper) *gin.Engine {
 	t.Helper()
 	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}}})
 	require.NoError(t, err)
-	return server.New(discard(), a, trips, defaultMaxRequestBytes, nil)
+	return server.New(discard(), a, trips, defaultMaxRequestBytes, nil, nil)
 }
 
 func TestProxyMarksUsageOfSharedCallAsRepeated(t *testing.T) {
