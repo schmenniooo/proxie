@@ -21,29 +21,9 @@ const (
 	ingestHeader  = "X-Audit-Ingest-Key"
 )
 
-// StatusError is a non-2xx answer of the audit backend.
-type StatusError struct{ Code int }
-
-func (e *StatusError) Error() string {
-	return fmt.Sprintf("audit: backend returned %d", e.Code)
-}
-
-// rejectedStatus returns the status when the backend refused the content of
-// a request, so sending the same bytes again cannot succeed. Other statuses
-// can recover without a change to the batch: 5xx and 429 pass, and 401, 403
-// and 404 point at a key or URL an operator can correct.
-func rejectedStatus(err error) (int, bool) {
-	var status *StatusError
-	if !errors.As(err, &status) {
-		return 0, false
-	}
-	switch status.Code {
-	case http.StatusBadRequest, http.StatusConflict,
-		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
-		return status.Code, true
-	}
-	return 0, false
-}
+// errRejected marks an answer that refuses the content of a request, so
+// sending the same bytes again cannot succeed.
+var errRejected = errors.New("audit: backend rejected the request")
 
 // Client posts signed batches, heartbeats and key registration to the
 // audit backend. The ingest key is sent as a header and never logged.
@@ -97,6 +77,8 @@ func (c *Client) SendHeartbeat(ctx context.Context, hb Heartbeat) error {
 	return c.post(ctx, pathHeartbeat, hb)
 }
 
+// post sends payload as JSON to path below the backend URL. A 2xx answer is
+// success. The error wraps errRejected when a retry cannot help.
 func (c *Client) post(ctx context.Context, path string, payload any) error {
 	if c == nil || c.base == nil {
 		return fmt.Errorf("audit: backend URL is unset")
@@ -119,8 +101,17 @@ func (c *Client) post(ctx context.Context, path string, payload any) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &StatusError{Code: resp.StatusCode}
+	switch code := resp.StatusCode; code {
+	case http.StatusBadRequest, http.StatusConflict,
+		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return fmt.Errorf("%w: status %d", errRejected, code)
+	default:
+		// Everything else can recover without a change to the batch: 5xx and
+		// 429 pass, and 401, 403 and 404 point at a key or URL an operator
+		// can correct.
+		if code < 200 || code >= 300 {
+			return fmt.Errorf("audit: backend returned %d", code)
+		}
+		return nil
 	}
-	return nil
 }

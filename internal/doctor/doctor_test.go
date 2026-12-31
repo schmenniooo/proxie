@@ -218,7 +218,7 @@ func TestRunChecksTheTenantStore(t *testing.T) {
 	upstream := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(upstream.Close)
 	cfg := newConfig(t, mr.Addr(), upstream.URL)
-	cfg.AuditEnabled = true
+	cfg.Audit.Enabled = true
 	cfg.Tenants = map[string]config.Tenant{}
 	cfg.TenantStoreURL = config.URL{URL: mustURL(t, raw)}
 

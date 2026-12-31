@@ -225,14 +225,16 @@ backend in signed batches. `Emit` never blocks a request.
   with backoff until the backend accepts the key, or accepts a batch or
   heartbeat signed with it.
 - A full buffer drops events, counts them and records a gap (tenant, agent
-  and sequence range). Gaps go out with the next batch and are kept until the
-  backend accepts one that carries them. Touching ranges are merged, so the
+  and sequence range). Gaps go out in requests of their own, one per tenant,
+  and are kept until the backend accepts them, so a rejected gap affects
+  neither events nor other tenants. Touching ranges are merged, so the
   gap list is bounded by the buffer size plus the number of agents.
 - A failed send is retried with backoff (100ms up to 5s). If the backend
   rejects the content of a batch (`400`, `409`, `413` or `422`) once the key
-  is known, the batch is not retried: its events are recorded as a gap, so
-  later events are not held up. `401`, `403` and `404` are retried, because
-  an operator can correct them.
+  is known, proxie halves the batch until the event at fault is alone and
+  records only that event as a gap. Later events and other tenants are not
+  affected. `401`, `403` and `404` are retried, because an operator can
+  correct them.
 - A signed heartbeat goes out every `PROXIE_AUDIT_HEARTBEAT_INTERVAL`.
 
 ## Cache key
@@ -335,6 +337,8 @@ All values are configurable by env var.
 Environment variables, wrapped in one config struct. Names below are the
 proposal and may be adjusted while building.
 
+Audit settings have their own [table](#audit-settings).
+
 The config struct is also the flag set of the CLI (Kong struct tags): every
 variable below except the per-tenant ones has a flag of the same name in
 kebab case (`PROXIE_CACHE_TTL` is `--cache-ttl`, `PROXIE_LOG_FILE` is
@@ -360,7 +364,6 @@ show up in the process list.
 | `PROXIE_ADDR` | Proxy listen address | `:8080` |
 | `PROXIE_ADMIN_API_TOKEN` | Admin listener token, sent as `X-Proxie-Admin-Token`. Not a tenant key: it authorizes every admin endpoint. Env only | required |
 | `PROXIE_ADMIN_ADDR` | Admin listen address. Do not expose it publicly | `:9090` |
-| `PROXIE_TENANT_STORE_URL` | Postgres URL of the read-only caller directory, including username and password (`postgres://user:password@host:5432/db`). URL-encode special characters in the password. Unused when audit is off | required when audit is enabled |
 | `PROXIE_UPSTREAM_TIMEOUT` | Upstream, non-streaming, total | `120s` |
 | `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` | Upstream, streaming, time to first piece | `30s` |
 | `PROXIE_STREAM_IDLE_TIMEOUT` | Upstream, streaming, max silence between pieces | `30s` |
@@ -372,7 +375,19 @@ show up in the process list.
 | `PROXIE_LOG_FILE_MAX_MB` | Rotate the log file at this size | `100` |
 | `PROXIE_LOG_FILE_MAX_BACKUPS` | Rotated log files to keep (`0` keeps all) | `5` |
 | `PROXIE_LOG_FILE_MAX_AGE_DAYS` | Delete rotated log files older than this (`0` keeps them) | `14` |
+
+### Audit settings
+
+Everything audit mode needs. All of it is unused while `PROXIE_AUDIT_ENABLED`
+is `false`. With audit on, set the backend URL, the ingest key, the tenant
+store URL and one host key source; the rest has defaults. The backend URL is
+where events are sent. The tenant store is where callers are looked up on
+every request, so the two are separate.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
 | `PROXIE_AUDIT_ENABLED` | Require the audit backend URL, ingest key and tenant store URL. Callers then come from Postgres. Local `task run` leaves this off | `false` |
+| `PROXIE_TENANT_STORE_URL` | Postgres URL of the read-only caller directory, including username and password (`postgres://user:password@host:5432/db`). URL-encode special characters in the password. Unused when audit is off | required when audit is enabled |
 | `PROXIE_AUDIT_BACKEND_URL` | Audit backend base URL (`http`/`https`) | required when audit is enabled |
 | `PROXIE_AUDIT_INGEST_KEY` | Credential for the audit backend. Env only | required when audit is enabled |
 | `PROXIE_AUDIT_HOST_KEY_FILE` | File with the Ed25519 host private key, mode 0600 | one host key source is required when audit is enabled |

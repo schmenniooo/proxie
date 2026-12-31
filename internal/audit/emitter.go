@@ -2,9 +2,11 @@ package audit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,10 +107,13 @@ type tenantCounters struct {
 	lastSeq uint64
 }
 
+// Compile-time check that *BatchEmitter implements Emitter.
 var _ Emitter = (*BatchEmitter)(nil)
 
-// NewEmitter starts the background sender and heartbeat. Call Close to
-// flush pending events.
+// NewEmitter fills unset options with defaults and starts the background
+// loop that registers the host key, sends batches and sends heartbeats. It
+// does not wait for the backend, so an outage does not delay startup. Call
+// Close to flush pending events and stop the loop.
 func NewEmitter(opts Options) (*BatchEmitter, error) {
 	if opts.Signer == nil {
 		return nil, fmt.Errorf("audit: signer is required")
@@ -161,8 +166,11 @@ func NewEmitter(opts Options) (*BatchEmitter, error) {
 	return e, nil
 }
 
-// Emit queues ev. It never blocks: a full buffer drops the oldest event
-// and records a gap. A closed emitter drops the event.
+// Emit numbers ev and queues it for the background loop. It does no network
+// I/O, so the request path never waits for the backend. A full buffer drops
+// the oldest event and records a gap. While a batch is in flight the oldest
+// events belong to that batch, so the new event is dropped instead. After
+// Close, events are ignored.
 func (e *BatchEmitter) Emit(ev Event) {
 	if e == nil {
 		return
@@ -199,6 +207,8 @@ func (e *BatchEmitter) Emit(ev Event) {
 	}
 }
 
+// prepareLocked fills missing event fields (source, id, time) and assigns the
+// next sequence number of the event's tenant and agent. The caller holds e.mu.
 func (e *BatchEmitter) prepareLocked(ev Event) ProducerEvent {
 	if ev.Source == "" {
 		ev.Source = SourceProxy
@@ -216,6 +226,8 @@ func (e *BatchEmitter) prepareLocked(ev Event) ProducerEvent {
 	return ProducerEvent{Event: ev, ProducerSeq: e.seq[key]}
 }
 
+// tenantLocked returns the counters of a tenant and creates them on first use.
+// The caller holds e.mu.
 func (e *BatchEmitter) tenantLocked(id string) *tenantCounters {
 	tc, ok := e.tenants[id]
 	if !ok {
@@ -269,7 +281,9 @@ func (e *BatchEmitter) Detail() Detail {
 	}
 }
 
-// Close stops the emitter and flushes pending events until ctx is done.
+// Close stops accepting events and lets the loop send what is pending. It
+// returns nil once everything was handled, or the error of ctx when time ran
+// out first; events still queued then are lost. Later calls do nothing.
 func (e *BatchEmitter) Close(ctx context.Context) error {
 	if e == nil {
 		return nil
@@ -293,6 +307,8 @@ func (e *BatchEmitter) Close(ctx context.Context) error {
 	}
 }
 
+// shutdownContext returns the context given to Close, which bounds the final
+// flush in the loop goroutine.
 func (e *BatchEmitter) shutdownContext() context.Context {
 	e.closeMu.Lock()
 	defer e.closeMu.Unlock()
@@ -302,6 +318,11 @@ func (e *BatchEmitter) shutdownContext() context.Context {
 	return context.Background()
 }
 
+// loop is the only goroutine that talks to the backend. It registers the host
+// key, then reacts to five signals until Close: a full batch is waiting
+// (wake), the flush interval passed, registration is due for a retry, a
+// heartbeat is due, or the emitter stops. On stop it flushes what is pending
+// and sends a last heartbeat.
 func (e *BatchEmitter) loop() {
 	defer close(e.done)
 	flush := time.NewTicker(e.opts.FlushInterval)
@@ -319,7 +340,8 @@ func (e *BatchEmitter) loop() {
 	// After a failed send the loop skips sends until resume instead of
 	// sleeping, so heartbeats and registration stay on schedule.
 	backoff := defaultBackoffMin
-	var resume time.Time
+	gapBackoff := defaultBackoffMin
+	var resume, gapResume time.Time
 	send := func() {
 		if time.Now().Before(resume) {
 			return
@@ -330,6 +352,17 @@ func (e *BatchEmitter) loop() {
 			return
 		}
 		backoff = defaultBackoffMin
+		// Gaps wait for their own backoff, so gaps the backend does not
+		// take never hold up events.
+		if time.Now().Before(gapResume) {
+			return
+		}
+		if err := e.sendGaps(context.Background()); err != nil {
+			gapResume = time.Now().Add(gapBackoff)
+			gapBackoff = nextBackoff(gapBackoff)
+			return
+		}
+		gapBackoff = defaultBackoffMin
 	}
 	for {
 		select {
@@ -361,6 +394,7 @@ func (e *BatchEmitter) loop() {
 	}
 }
 
+// nextBackoff doubles d up to defaultBackoffMax.
 func nextBackoff(d time.Duration) time.Duration { return min(d*2, defaultBackoffMax) }
 
 // register publishes the host key. The loop repeats it until the backend
@@ -375,16 +409,21 @@ func (e *BatchEmitter) register(ctx context.Context) {
 	e.registered = true
 }
 
-// flushAll sends what is left until nothing is pending or ctx is done.
+// flushAll is the final flush at shutdown. It sends all events, then the
+// gaps, until nothing is pending or ctx is done, and waits between failed attempts so a
+// backend that is down is not flooded.
 func (e *BatchEmitter) flushAll(ctx context.Context) {
 	backoff := defaultBackoffMin
 	for e.buf.pending() && ctx.Err() == nil {
 		err := e.flushOnce(ctx)
+		if err == nil && e.buf.len() == 0 {
+			err = e.sendGaps(ctx)
+		}
 		if err == nil {
 			backoff = defaultBackoffMin
 			continue
 		}
-		if _, rejected := rejectedStatus(err); rejected && e.buf.len() == 0 {
+		if errors.Is(err, errRejected) && e.buf.len() == 0 {
 			return // only gaps are left and the backend does not take them
 		}
 		select {
@@ -395,47 +434,82 @@ func (e *BatchEmitter) flushAll(ctx context.Context) {
 	}
 }
 
+// flushOnce sends up to BatchSize of the oldest events, normally as one
+// batch. An error means the caller should retry later.
+//
+// When the backend rejects the content of a batch, flushOnce halves it until
+// the event at fault is alone, and only that one is given up. A batch mixes
+// tenants, so dropping it as a whole would let one caller's bad event erase
+// the events of others.
 func (e *BatchEmitter) flushOnce(ctx context.Context) error {
+	size := e.opts.BatchSize
+	isolating := false
+	for left := size; left > 0; {
+		n, err := e.sendFront(ctx, min(size, left))
+		switch {
+		case err == nil:
+			if !isolating || n == 0 {
+				return nil
+			}
+			left -= n
+			size = left
+		case errors.Is(err, errRejected) && e.registered && n > 1:
+			if !isolating {
+				isolating = true
+				left = n
+			}
+			size = n / 2
+		default:
+			return err
+		}
+	}
+	return nil
+}
+
+// sendFront sends up to limit of the oldest events as one signed batch and
+// returns how many that were. With nothing to send it returns 0 and nil.
+//
+// Events stay in the buffer until the outcome is known:
+//   - Accepted: the events are removed and counted as sent.
+//   - A single event rejected for its content, with a registered key: the
+//     event becomes a gap and the error is nil, because it is dealt with.
+//   - Any other failure: the events are kept and the error is returned.
+//
+// e.flushing tells Emit not to evict the events in flight. e.mu is not held
+// during the request, so Emit does not wait for the network.
+func (e *BatchEmitter) sendFront(ctx context.Context, limit int) (int, error) {
 	e.mu.Lock()
 	e.flushing = true
-	events := e.buf.peek(e.opts.BatchSize)
-	gaps := e.buf.takeGaps()
+	events := e.buf.peek(limit)
 	e.mu.Unlock()
-	acked := false
 	defer func() {
 		e.mu.Lock()
-		if !acked {
-			e.buf.restoreGaps()
-		}
 		e.flushing = false
 		e.mu.Unlock()
 	}()
-	if len(events) == 0 && len(gaps) == 0 {
-		return nil
+	if len(events) == 0 {
+		return 0, nil
 	}
-	batch, err := e.signBatch(events, gaps)
+	batch, err := e.signBatch(events, nil)
 	if err != nil {
 		e.errors.Add(1)
-		return err
+		return len(events), err
 	}
 	if err := e.client.SendBatch(ctx, batch); err != nil {
 		e.errors.Add(1)
 		e.degraded.Store(true)
 		// Before registration the backend may reject any batch, so only a
 		// known key makes a rejection final.
-		if status, rejected := rejectedStatus(err); rejected && e.registered && len(events) > 0 {
+		if errors.Is(err, errRejected) && e.registered && len(events) == 1 {
 			e.discard(events)
-			e.log.Warn("audit batch rejected, events recorded as gap",
-				slog.Int("status", status), slog.Int("events", len(events)))
-			return nil
+			e.log.Warn("audit event rejected, recorded as gap", slog.Any("error", err))
+			return 1, nil
 		}
-		e.log.Warn("audit batch send failed")
-		return err
+		e.log.Warn("audit batch send failed", slog.Int("events", len(events)))
+		return len(events), err
 	}
 	e.mu.Lock()
 	e.buf.dropFront(len(events))
-	e.buf.ackGaps()
-	acked = true
 	e.mu.Unlock()
 	e.registered = true
 	e.sent.Add(uint64(len(events)))
@@ -449,7 +523,44 @@ func (e *BatchEmitter) flushOnce(ctx context.Context) error {
 		tc.sent++
 	}
 	e.mu.Unlock()
-	return nil
+	return len(events), nil
+}
+
+// sendGaps reports the pending gaps, one request per tenant. They are not
+// attached to events: a rejection would not tell which of the two is at
+// fault. A rejected tenant's gaps stay pending and the other tenants are still
+// tried. Any other failure ends the attempt. The first error is returned.
+func (e *BatchEmitter) sendGaps(ctx context.Context) error {
+	gaps := e.buf.takeGaps()
+	var unsent []Gap
+	var first error
+	for len(gaps) > 0 {
+		end := slices.IndexFunc(gaps, func(g Gap) bool { return g.TenantID != gaps[0].TenantID })
+		if end < 0 {
+			end = len(gaps)
+		}
+		tenant := gaps[:end]
+		batch, err := e.signBatch(nil, tenant)
+		if err == nil {
+			err = e.client.SendBatch(ctx, batch)
+		}
+		if err != nil {
+			e.errors.Add(1)
+			e.degraded.Store(true)
+			e.log.Warn("audit gap report failed", slog.Int("gaps", end))
+			if first == nil {
+				first = err
+			}
+			if !errors.Is(err, errRejected) {
+				unsent = append(unsent, gaps...)
+				break
+			}
+			unsent = append(unsent, tenant...)
+		}
+		gaps = gaps[end:]
+	}
+	e.buf.settleGaps(unsent)
+	return first
 }
 
 // discard gives up on events the backend rejected for good. They count as
@@ -467,6 +578,9 @@ func (e *BatchEmitter) discard(events []ProducerEvent) {
 	}
 }
 
+// signBatch builds the message for a batch of events or of gaps. The signature covers the hash of the
+// events, the first and last sequence number and the key id. It does not
+// cover the gaps.
 func (e *BatchEmitter) signBatch(events []ProducerEvent, gaps []Gap) (Batch, error) {
 	hash, err := ProducerHash(events)
 	if err != nil {
@@ -489,6 +603,9 @@ func (e *BatchEmitter) signBatch(events []ProducerEvent, gaps []Gap) (Batch, err
 	return batch, nil
 }
 
+// sendHeartbeat sends one signed liveness message with the binary hash and the
+// last assigned sequence number. A failure only marks the emitter degraded;
+// the next tick tries again.
 func (e *BatchEmitter) sendHeartbeat(ctx context.Context) {
 	e.mu.Lock()
 	last := e.lastSeq

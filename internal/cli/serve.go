@@ -29,7 +29,7 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 
 	var store tenants.Store
-	if cfg.AuditEnabled {
+	if cfg.Audit.Enabled {
 		pg, err := tenants.OpenPostgres(ctx, cfg.TenantStoreURL.String())
 		if err != nil {
 			return fmt.Errorf("invalid configuration:\n%w", err)
@@ -52,31 +52,6 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	gin.SetMode(gin.ReleaseMode)
 
 	logger.Info("starting proxie", slog.String("version", version), slog.Any("config", *cfg))
-
-	var emitter *audit.BatchEmitter
-	if cfg.AuditEnabled {
-		priv, err := audit.LoadHostKey(cfg.AuditHostKeyFile, cfg.AuditHostKey)
-		if err != nil {
-			return fmt.Errorf("invalid configuration:\naudit host key: %w", err)
-		}
-		signer, err := audit.NewSigner(priv)
-		if err != nil {
-			return fmt.Errorf("invalid configuration:\naudit host key: %w", err)
-		}
-		emitter, err = audit.NewEmitter(audit.Options{
-			BackendURL:        cfg.AuditBackendURL.URL,
-			IngestKey:         cfg.AuditIngestKey,
-			RegisterToken:     cfg.AuditRegisterToken,
-			Signer:            signer,
-			BufferSize:        cfg.AuditBufferSize,
-			BatchSize:         cfg.AuditBatchSize,
-			HeartbeatInterval: cfg.AuditHeartbeatInterval,
-			Logger:            logger,
-		})
-		if err != nil {
-			return fmt.Errorf("audit emitter: %w", err)
-		}
-	}
 
 	fwd := proxy.New(proxy.Options{
 		Timeout:                cfg.UpstreamTimeout,
@@ -116,6 +91,21 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		trips = server.NewPassThrough(fwd)
 	}
 
+	// Work that is left after the last request, done within the shutdown
+	// timeout. Without audit there is none and no emitter exists.
+	var drains []func(context.Context)
+	if cfg.Audit.Enabled {
+		emitter, err := newEmitter(cfg, logger)
+		if err != nil {
+			return err
+		}
+		drains = append(drains, func(ctx context.Context) {
+			if err := emitter.Close(ctx); err != nil {
+				logger.Warn("audit flush incomplete")
+			}
+		})
+	}
+
 	proxyLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Addr)
 	if err != nil {
 		logger.Error("listen failed", slog.String("addr", cfg.Addr), slog.Any("error", err))
@@ -137,14 +127,6 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
 	metrics := server.NewMetrics()
-	var drains []func(context.Context)
-	if emitter != nil {
-		drains = append(drains, func(ctx context.Context) {
-			if err := emitter.Close(ctx); err != nil {
-				logger.Warn("audit flush incomplete")
-			}
-		})
-	}
 	if err := server.RunAll(ctx, []server.Endpoint{
 		{Listener: proxyLn, Handler: server.New(logger, directory, trips, cfg.MaxRequestBytes, metrics)},
 		{Listener: adminLn, Handler: server.NewAdmin(logger, server.AdminOptions{
@@ -161,4 +143,31 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 	logger.Info("proxie stopped")
 	return nil
+}
+
+// newEmitter loads the host key and starts the audit emitter. Call it only
+// when audit is enabled.
+func newEmitter(cfg *config.Config, logger *slog.Logger) (*audit.BatchEmitter, error) {
+	priv, err := audit.LoadHostKey(cfg.Audit.HostKeyFile, cfg.Audit.HostKey)
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration:\naudit host key: %w", err)
+	}
+	signer, err := audit.NewSigner(priv)
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration:\naudit host key: %w", err)
+	}
+	emitter, err := audit.NewEmitter(audit.Options{
+		BackendURL:        cfg.Audit.BackendURL.URL,
+		IngestKey:         cfg.Audit.IngestKey,
+		RegisterToken:     cfg.Audit.RegisterToken,
+		Signer:            signer,
+		BufferSize:        cfg.Audit.BufferSize,
+		BatchSize:         cfg.Audit.BatchSize,
+		HeartbeatInterval: cfg.Audit.HeartbeatInterval,
+		Logger:            logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("audit emitter: %w", err)
+	}
+	return emitter, nil
 }

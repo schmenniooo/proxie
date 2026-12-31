@@ -387,7 +387,7 @@ func newAdminWithStore(t *testing.T, logger *slog.Logger) (*gin.Engine, *tenants
 	t.Cleanup(func() { _ = dir.Close() })
 	token, err := auth.NewAdminToken(cfg.AdminAPIToken)
 	require.NoError(t, err)
-	cfg.AuditEnabled = true
+	cfg.Audit.Enabled = true
 	admin := server.NewAdmin(logger, server.AdminOptions{
 		Config:       cfg,
 		Token:        token,

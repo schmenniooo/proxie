@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync"
 	"testing"
 
@@ -65,6 +66,10 @@ type fakeBackend struct {
 	fail    bool
 	// batchStatus holds the statuses of the next batch requests, in order.
 	batchStatus []int
+	// rejectModel rejects every batch with an event of that model.
+	rejectModel string
+	// rejectGapsOf rejects every batch with a gap of that tenant.
+	rejectGapsOf string
 	// registerFailures rejects that many registrations. Until one is
 	// accepted, batches and heartbeats are rejected as from an unknown key.
 	registerFailures int
@@ -129,6 +134,14 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 	case "/v1/batches":
 		var b audit.Batch
 		_ = json.Unmarshal(body, &b)
+		if f.rejectModel != "" && slices.ContainsFunc(b.Events, func(ev audit.ProducerEvent) bool { return ev.Meta.Model == f.rejectModel }) {
+			http.Error(w, "bad event", http.StatusBadRequest)
+			return
+		}
+		if f.rejectGapsOf != "" && slices.ContainsFunc(b.Gaps, func(g audit.Gap) bool { return g.TenantID == f.rejectGapsOf }) {
+			http.Error(w, "bad gap", http.StatusBadRequest)
+			return
+		}
 		f.batches = append(f.batches, b)
 	case "/v1/heartbeats":
 		var h audit.Heartbeat

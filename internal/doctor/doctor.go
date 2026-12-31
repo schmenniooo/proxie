@@ -82,7 +82,7 @@ func Run(ctx context.Context, cfg config.Config, loadErr error) []Result {
 }
 
 func checkTenantStore(ctx context.Context, cfg config.Config) ([]config.Tenant, *Result) {
-	if !cfg.AuditEnabled || cfg.TenantStoreURL.URL == nil {
+	if !cfg.Audit.Enabled || cfg.TenantStoreURL.URL == nil {
 		return nil, nil
 	}
 	safe := config.RedactURL(cfg.TenantStoreURL.URL)

@@ -30,8 +30,8 @@ type ringBuffer struct {
 	head    int
 	count   int
 	dropped uint64
-	// gaps are unreported. sending are part of the batch in flight; they
-	// are kept apart so that drops during the send are not lost with them.
+	// gaps are unreported. sending are in flight to the backend; they are
+	// kept apart so that drops during the send are not lost with them.
 	gaps    gapSet
 	sending gapSet
 }
@@ -45,6 +45,8 @@ type chain struct{ tenant, agent string }
 // plus the number of chains, however long an outage lasts.
 type gapSet map[chain][]Gap
 
+// add inserts g at its place in the chain and merges it with a gap that ends
+// right before it or starts right after it.
 func (s gapSet) add(g Gap) {
 	key := chain{g.TenantID, g.AgentID}
 	list := s[key]
@@ -65,6 +67,7 @@ func (s gapSet) add(g Gap) {
 	s[key] = list
 }
 
+// addAll adds every gap of other.
 func (s gapSet) addAll(other gapSet) {
 	for _, list := range other {
 		for _, g := range list {
@@ -89,6 +92,7 @@ func (s gapSet) list() []Gap {
 	return out
 }
 
+// newRingBuffer allocates the whole buffer up front. capacity is at least 1.
 func newRingBuffer(capacity int) *ringBuffer {
 	if capacity < 1 {
 		capacity = 1
@@ -96,14 +100,17 @@ func newRingBuffer(capacity int) *ringBuffer {
 	return &ringBuffer{items: make([]ProducerEvent, capacity), gaps: gapSet{}, sending: gapSet{}}
 }
 
+// cap is the fixed number of events the buffer can hold.
 func (r *ringBuffer) cap() int { return len(r.items) }
 
+// len is the number of queued events, including those in flight.
 func (r *ringBuffer) len() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.count
 }
 
+// droppedCount is the number of events dropped since the start.
 func (r *ringBuffer) droppedCount() uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -147,6 +154,7 @@ func (r *ringBuffer) push(ev ProducerEvent) (dropped bool) {
 	return dropped
 }
 
+// recordGapLocked records ev as lost. The caller holds r.mu.
 func (r *ringBuffer) recordGapLocked(ev ProducerEvent) {
 	r.gaps.add(Gap{
 		TenantID: ev.TenantID,
@@ -157,6 +165,7 @@ func (r *ringBuffer) recordGapLocked(ev ProducerEvent) {
 	})
 }
 
+// peek copies up to n of the oldest events and leaves them queued.
 func (r *ringBuffer) peek(n int) []ProducerEvent {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -187,6 +196,8 @@ func (r *ringBuffer) rejectFront(n int) {
 	})
 }
 
+// removeFrontLocked removes up to n of the oldest events and calls each, when
+// set, for every one of them. The caller holds r.mu.
 func (r *ringBuffer) removeFrontLocked(n int, each func(ProducerEvent)) {
 	for range min(n, r.count) {
 		if each != nil {
@@ -198,8 +209,8 @@ func (r *ringBuffer) removeFrontLocked(n int, each func(ProducerEvent)) {
 	}
 }
 
-// takeGaps returns the gaps to report with the next batch. ackGaps or
-// restoreGaps must follow once the outcome of the send is known.
+// takeGaps returns the unreported gaps to send. settleGaps must follow once
+// the outcome is known.
 func (r *ringBuffer) takeGaps() []Gap {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -207,18 +218,14 @@ func (r *ringBuffer) takeGaps() []Gap {
 	return r.sending.list()
 }
 
-// ackGaps forgets the taken gaps: the backend has them.
-func (r *ringBuffer) ackGaps() {
+// settleGaps ends what takeGaps started: unsent gaps become pending again,
+// the others are forgotten because the backend has them.
+func (r *ringBuffer) settleGaps(unsent []Gap) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sending = gapSet{}
-}
-
-// restoreGaps puts the taken gaps back after a failed send.
-func (r *ringBuffer) restoreGaps() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.gaps.addAll(r.sending)
+	for _, g := range unsent {
+		r.gaps.add(g)
+	}
 	r.sending = gapSet{}
 }
 

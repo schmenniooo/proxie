@@ -153,6 +153,62 @@ func TestRejectedBatchBecomesAGapAndDoesNotBlockLaterEvents(t *testing.T) {
 	}
 }
 
+func TestOnlyTheRejectedEventIsDroppedFromABatch(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.rejectModel = "bad"
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	waitForStart(t, backend)
+
+	// Hold the first batch back, so the next events share one batch.
+	backend.block()
+	em.Emit(audit.Event{TenantID: "acme", AgentID: "app"})
+	require.Eventually(t, func() bool { return backend.batchRequestCount() == 1 }, 2*time.Second, time.Millisecond)
+	for _, tenant := range []string{"acme", "acme", "evil", "acme", "acme", "evil", "acme"} {
+		ev := audit.Event{TenantID: tenant, AgentID: "app"}
+		if tenant == "evil" {
+			ev.Meta.Model = "bad"
+		}
+		em.Emit(ev)
+	}
+	backend.release()
+
+	require.Eventually(t, func() bool {
+		return reportedGap(backend, audit.Gap{TenantID: "evil", AgentID: "app", FromSeq: 1, ToSeq: 2, Dropped: 2}) ||
+			(reportedGap(backend, audit.Gap{TenantID: "evil", AgentID: "app", FromSeq: 1, ToSeq: 1, Dropped: 1}) &&
+				reportedGap(backend, audit.Gap{TenantID: "evil", AgentID: "app", FromSeq: 2, ToSeq: 2, Dropped: 1}))
+	}, 3*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return em.Detail().Tenants["acme"].Sent == 6 }, 2*time.Second, 10*time.Millisecond)
+	tenants := em.Detail().Tenants
+	assert.Zero(t, tenants["acme"].Dropped)
+	assert.Equal(t, uint64(2), tenants["evil"].Dropped)
+}
+
+func TestARejectedGapDoesNotAffectEventsOrOtherTenants(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.rejectModel = "bad"
+	backend.rejectGapsOf = "evil"
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	waitForStart(t, backend)
+
+	bad := audit.Meta{Model: "bad"}
+	em.Emit(audit.Event{TenantID: "evil", AgentID: "app", Meta: bad})
+	require.Eventually(t, func() bool { return em.Status().Dropped == 1 }, 2*time.Second, 5*time.Millisecond)
+	for range 5 {
+		em.Emit(sampleEvent())
+	}
+	em.Emit(audit.Event{TenantID: "acme", AgentID: "app", Meta: bad})
+
+	require.Eventually(t, func() bool {
+		return em.Detail().Tenants["acme"].Sent == 5 &&
+			reportedGap(backend, audit.Gap{TenantID: "acme", AgentID: "app", FromSeq: 6, ToSeq: 6, Dropped: 1})
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, uint64(2), em.Status().Dropped)
+	// The backend never took this gap, so it stays pending.
+	assert.Contains(t, em.Detail().Gaps, audit.Gap{TenantID: "evil", AgentID: "app", FromSeq: 1, ToSeq: 1, Dropped: 1})
+}
+
 func TestRecoverableRejectionsAreRetried(t *testing.T) {
 	backend := newFakeBackend(t)
 	backend.rejectBatches(http.StatusUnauthorized, http.StatusNotFound, http.StatusTooManyRequests)

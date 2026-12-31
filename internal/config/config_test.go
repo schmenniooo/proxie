@@ -82,9 +82,9 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, ":9090", cfg.AdminAddr)
 	assert.Equal(t, "admin-token", cfg.AdminAPIToken)
 	assert.Nil(t, cfg.TenantStoreURL.URL)
-	assert.False(t, cfg.AuditEnabled)
-	assert.Nil(t, cfg.AuditBackendURL.URL)
-	assert.Empty(t, cfg.AuditIngestKey)
+	assert.False(t, cfg.Audit.Enabled)
+	assert.Nil(t, cfg.Audit.BackendURL.URL)
+	assert.Empty(t, cfg.Audit.IngestKey)
 	assert.Equal(t, 120*time.Second, cfg.UpstreamTimeout)
 	assert.Equal(t, 30*time.Second, cfg.StreamFirstByteTimeout)
 	assert.Equal(t, 30*time.Second, cfg.StreamIdleTimeout)
@@ -157,9 +157,9 @@ func TestLoadOverrides(t *testing.T) {
 		FileMaxBackups: 0,
 		FileMaxAgeDays: 0,
 	}, cfg.Log)
-	assert.True(t, cfg.AuditEnabled)
-	assert.Equal(t, "https://audit.example.com/ingest", cfg.AuditBackendURL.String())
-	assert.Equal(t, "ingest-secret", cfg.AuditIngestKey)
+	assert.True(t, cfg.Audit.Enabled)
+	assert.Equal(t, "https://audit.example.com/ingest", cfg.Audit.BackendURL.String())
+	assert.Equal(t, "ingest-secret", cfg.Audit.IngestKey)
 }
 
 func TestLoadRequiredVars(t *testing.T) {
@@ -268,9 +268,9 @@ func TestLoadAuditEnabledAcceptsIdentitySettings(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 
-	assert.True(t, cfg.AuditEnabled)
-	assert.Equal(t, "https://audit.example.com", cfg.AuditBackendURL.String())
-	assert.Equal(t, "ingest-key", cfg.AuditIngestKey)
+	assert.True(t, cfg.Audit.Enabled)
+	assert.Equal(t, "https://audit.example.com", cfg.Audit.BackendURL.String())
+	assert.Equal(t, "ingest-key", cfg.Audit.IngestKey)
 	assert.Equal(t, "postgres://proxie:storesecret@db:5432/proxie", cfg.TenantStoreURL.String())
 	assert.Empty(t, cfg.Tenants)
 }
@@ -320,7 +320,7 @@ func TestLoadAuditDisabledIgnoresTenantStoreURL(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 
-	assert.False(t, cfg.AuditEnabled)
+	assert.False(t, cfg.Audit.Enabled)
 	assert.Equal(t, []string{"acme-key"}, cfg.Tenants["acme"].Keys)
 }
 
@@ -342,7 +342,7 @@ func TestLoadAuditDisabledIgnoresMissingIdentitySettings(t *testing.T) {
 	cfg, err := load(t, nil, nil)
 	require.NoError(t, err)
 
-	assert.False(t, cfg.AuditEnabled)
+	assert.False(t, cfg.Audit.Enabled)
 }
 
 func TestLoadInvalidURLErrorHidesPassword(t *testing.T) {
