@@ -3,6 +3,7 @@
 package usage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,9 +21,12 @@ const maxKeyBytes = 32
 
 // Usage is the token and byte volume of one response. InputTokens includes
 // tokens written to or read from the provider's prompt cache. Incomplete is
-// set when the body was not read to a clean end: the caller left, the
-// upstream broke, or no first piece arrived. Reported is set when the
-// response carried token counts, so it separates "0 tokens" from "unknown".
+// set when the body was not read to a clean end (the caller left, the
+// upstream broke, or no first piece arrived) or a stream ended before its
+// final counts. Reported is set when the response carried token counts, so
+// it separates "0 tokens" from "unknown". Repeated is set by the proxy
+// handler when this request did not spend the tokens itself, for example a
+// cache hit. Leave those out of a sum.
 type Usage struct {
 	InputTokens  int64
 	OutputTokens int64
@@ -30,6 +34,7 @@ type Usage struct {
 	Bytes        int64
 	Incomplete   bool
 	Reported     bool
+	Repeated     bool
 }
 
 // NoBody is the usage of a response that never produced a body, such as
@@ -41,6 +46,7 @@ func NoBody() Usage {
 // Body wraps a response body. Read returns the upstream bytes unchanged
 // and records usage as they pass. Close drops the parse buffer.
 type Body struct {
+	ctx    context.Context
 	inner  io.ReadCloser
 	stream bool
 	scan   usageScan
@@ -53,13 +59,15 @@ type Body struct {
 }
 
 // Wrap returns a Body that observes r. contentType selects JSON or
-// event-stream parsing. A nil r is treated as an empty body.
-func Wrap(r io.ReadCloser, contentType string) *Body {
+// event-stream parsing. A nil r is treated as an empty body. ctx is the
+// caller's: an end that is read after it was cancelled is not a clean one,
+// because cancelling the upstream request can look like EOF.
+func Wrap(ctx context.Context, r io.ReadCloser, contentType string) *Body {
 	if r == nil {
 		r = http.NoBody
 	}
 	stream := eventStream(contentType)
-	return &Body{inner: r, stream: stream, scan: usageScan{wrapped: stream}}
+	return &Body{ctx: ctx, inner: r, stream: stream, scan: usageScan{wrapped: stream}}
 }
 
 // Read passes bytes through and feeds the parser. The returned slice is
@@ -70,7 +78,7 @@ func (b *Body) Read(p []byte) (int, error) {
 		b.bytes += int64(n)
 		b.feed(p[:n])
 	}
-	if errors.Is(err, io.EOF) {
+	if errors.Is(err, io.EOF) && b.ctx.Err() == nil {
 		b.eof = true
 	}
 	return n, err
@@ -92,7 +100,7 @@ func (b *Body) Close() error {
 func (b *Body) Usage() Usage {
 	u := b.tokens.usage()
 	u.Bytes = b.bytes
-	u.Incomplete = !b.eof
+	u.Incomplete = !b.eof || b.tokens.provisional
 	return u
 }
 
@@ -133,14 +141,18 @@ type rawUsage struct {
 // tokens collects the counts of one response. A stream reports them more
 // than once; a later figure replaces the earlier one.
 type tokens struct {
-	// Anthropic reports cached input next to the input tokens. OpenAI
-	// already includes it in them.
+	// Anthropic reports cached input next to input_tokens. OpenAI already
+	// includes it in prompt_tokens, also when a gateway sends both.
 	input, cacheWrite, cacheRead int64
+	cacheIncluded                bool
 	output, total                int64
 	reported                     bool
+	// provisional is set while only Anthropic's message_start was seen. Its
+	// output count is a placeholder until message_delta.
+	provisional bool
 }
 
-func (t *tokens) apply(raw rawUsage) {
+func (t *tokens) apply(raw rawUsage, messageStart bool) {
 	set := func(dst, src *int64) {
 		if src != nil {
 			*dst = *src
@@ -153,13 +165,28 @@ func (t *tokens) apply(raw rawUsage) {
 	set(&t.cacheRead, raw.CacheReadTokens)
 	set(&t.output, raw.OutputTokens)
 	set(&t.output, raw.CompletionTokens)
-	t.total = t.input + t.cacheWrite + t.cacheRead + t.output
+	if raw.InputTokens != nil || raw.PromptTokens != nil {
+		t.cacheIncluded = raw.PromptTokens != nil
+	}
+	if messageStart {
+		t.provisional = true
+	} else if raw.OutputTokens != nil || raw.CompletionTokens != nil {
+		t.provisional = false
+	}
+	t.total = t.allInput() + t.output
 	set(&t.total, raw.TotalTokens)
+}
+
+func (t *tokens) allInput() int64 {
+	if t.cacheIncluded {
+		return t.input
+	}
+	return t.input + t.cacheWrite + t.cacheRead
 }
 
 func (t *tokens) usage() Usage {
 	return Usage{
-		InputTokens:  t.input + t.cacheWrite + t.cacheRead,
+		InputTokens:  t.allInput(),
 		OutputTokens: t.output,
 		TotalTokens:  t.total,
 		Reported:     t.reported,
@@ -201,7 +228,7 @@ type usageScan struct {
 	wrapped bool
 
 	depth     int
-	inWrapper bool // the open object at depth 2 is such a wrapper
+	wrapper   string // key of the open object at depth 2, if it is one of these
 	inString  bool
 	escape    bool
 	expectKey bool
@@ -219,7 +246,7 @@ func (s *usageScan) reset() {
 	*s = usageScan{wrapped: s.wrapped}
 }
 
-func (s *usageScan) next(c byte, apply func(rawUsage)) {
+func (s *usageScan) next(c byte, apply func(raw rawUsage, messageStart bool)) {
 	if s.capturing {
 		s.capture(c, apply)
 		return
@@ -243,8 +270,9 @@ func (s *usageScan) next(c byte, apply func(rawUsage)) {
 			return
 		}
 		s.open()
-		s.inWrapper = s.inWrapper || s.depth == 2 && s.wrapped &&
-			(string(s.key) == "message" || string(s.key) == "response")
+		if key := string(s.key); s.depth == 2 && s.wrapped && (key == "message" || key == "response") {
+			s.wrapper = key
+		}
 		s.expectKey = s.usageLevel()
 		s.key = s.key[:0]
 	case '[':
@@ -252,7 +280,7 @@ func (s *usageScan) next(c byte, apply func(rawUsage)) {
 		s.key = s.key[:0]
 	case '}', ']':
 		if s.depth == 2 {
-			s.inWrapper = false
+			s.wrapper = ""
 		}
 		s.depth--
 		s.expectKey = false
@@ -270,7 +298,7 @@ func (s *usageScan) open() {
 
 // usageLevel reports whether a usage object may appear at this depth.
 func (s *usageScan) usageLevel() bool {
-	return s.depth == 1 || s.depth == 2 && s.inWrapper
+	return s.depth == 1 || s.depth == 2 && s.wrapper != ""
 }
 
 // stringByte handles a byte inside a string. Only keys are kept, and only
@@ -292,7 +320,7 @@ func (s *usageScan) stringByte(c byte) {
 }
 
 // capture collects the usage object up to its closing brace.
-func (s *usageScan) capture(c byte, apply func(rawUsage)) {
+func (s *usageScan) capture(c byte, apply func(raw rawUsage, messageStart bool)) {
 	if len(s.object) >= MaxParseBytes {
 		s.overflow = true
 		s.object = nil
@@ -316,7 +344,7 @@ func (s *usageScan) capture(c byte, apply func(rawUsage)) {
 		}
 		var raw rawUsage
 		if !s.overflow && json.Unmarshal(s.object, &raw) == nil {
-			apply(raw)
+			apply(raw, s.wrapper == "message")
 		}
 		s.capturing, s.overflow = false, false
 		s.object = nil

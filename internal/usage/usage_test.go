@@ -1,6 +1,7 @@
 package usage_test
 
 import (
+	"context"
 	"errors"
 	"io"
 	"strings"
@@ -40,7 +41,7 @@ func readAll(t *testing.T, body io.ReadCloser) string {
 
 func TestNonStreamReadsUsageFromJSON(t *testing.T) {
 	payload := `{"id":"msg_1","content":[{"type":"text","text":"secret-response"}],"usage":{"input_tokens":11,"output_tokens":7}}`
-	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(payload)}, "application/json")
 
 	got := readAll(t, body)
 
@@ -55,7 +56,7 @@ func TestNonStreamReadsUsageFromJSON(t *testing.T) {
 
 func TestNonStreamReadsOpenAIUsage(t *testing.T) {
 	payload := `{"id":"chatcmpl-1","choices":[{"message":{"content":"secret-response"}}],"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}}`
-	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json; charset=utf-8")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(payload)}, "application/json; charset=utf-8")
 
 	_ = readAll(t, body)
 
@@ -81,7 +82,7 @@ func TestSSEReadsAnthropicUsage(t *testing.T) {
 		`data: {"type":"message_stop"}`,
 		"",
 	}, "\n")
-	body := usage.Wrap(nopCloser{strings.NewReader(stream)}, "text/event-stream")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(stream)}, "text/event-stream")
 
 	got := readAll(t, body)
 
@@ -103,7 +104,7 @@ func TestSSEReadsOpenAIUsageFromLastChunk(t *testing.T) {
 		"data: [DONE]",
 		"",
 	}, "\n")
-	body := usage.Wrap(nopCloser{strings.NewReader(stream)}, "text/event-stream; charset=utf-8")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(stream)}, "text/event-stream; charset=utf-8")
 
 	_ = readAll(t, body)
 
@@ -121,7 +122,7 @@ func TestSSEWithoutUsageCountsBytesOnly(t *testing.T) {
 		"data: [DONE]",
 		"",
 	}, "\n")
-	body := usage.Wrap(nopCloser{strings.NewReader(stream)}, "text/event-stream")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(stream)}, "text/event-stream")
 
 	_ = readAll(t, body)
 
@@ -135,7 +136,7 @@ func TestSSEWithoutUsageCountsBytesOnly(t *testing.T) {
 
 func TestCleanEndIsComplete(t *testing.T) {
 	payload := `{"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`
-	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(payload)}, "application/json")
 
 	_ = readAll(t, body)
 
@@ -144,7 +145,7 @@ func TestCleanEndIsComplete(t *testing.T) {
 
 func TestClientAbortMarksIncomplete(t *testing.T) {
 	payload := `{"content":"secret-response","usage":{"input_tokens":3,"output_tokens":1}}`
-	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(payload)}, "application/json")
 
 	_, err := body.Read(make([]byte, 8))
 	require.NoError(t, err)
@@ -158,7 +159,7 @@ func TestClientAbortMarksIncomplete(t *testing.T) {
 
 func TestUpstreamAbortMarksIncomplete(t *testing.T) {
 	stream := "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":0}}}\n\n"
-	body := usage.Wrap(errAfter{r: strings.NewReader(stream), err: errors.New("upstream broke")}, "text/event-stream")
+	body := usage.Wrap(t.Context(), errAfter{r: strings.NewReader(stream), err: errors.New("upstream broke")}, "text/event-stream")
 
 	_, err := io.Copy(io.Discard, body)
 	require.Error(t, err)
@@ -173,7 +174,7 @@ func TestUpstreamAbortMarksIncomplete(t *testing.T) {
 func TestVeryLargeResponseKeepsBufferBounded(t *testing.T) {
 	secret := "secret-large-response"
 	payload := `{"id":"1","content":"` + secret + strings.Repeat("x", usage.MaxParseBytes+4096) + `","usage":{"input_tokens":21,"output_tokens":2,"total_tokens":23}}`
-	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(payload)}, "application/json")
 
 	got, err := io.ReadAll(body)
 	require.NoError(t, err)
@@ -201,7 +202,7 @@ func TestVeryLargeSSELineKeepsBufferBounded(t *testing.T) {
 		`data: {"type":"message_delta","usage":{"output_tokens":3}}`,
 		"",
 	}, "\n")
-	body := usage.Wrap(nopCloser{strings.NewReader(stream)}, "text/event-stream")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(stream)}, "text/event-stream")
 
 	got, err := io.ReadAll(body)
 	require.NoError(t, err)
@@ -219,7 +220,7 @@ func TestVeryLargeSSELineKeepsBufferBounded(t *testing.T) {
 
 func TestSSEUsageAcrossSplitReads(t *testing.T) {
 	stream := "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n"
-	body := usage.Wrap(nopCloser{&oneByteReader{r: strings.NewReader(stream)}}, "text/event-stream")
+	body := usage.Wrap(t.Context(), nopCloser{&oneByteReader{r: strings.NewReader(stream)}}, "text/event-stream")
 
 	got := readAll(t, body)
 
@@ -249,7 +250,7 @@ func TestMissingFirstPieceIsIncomplete(t *testing.T) {
 
 func TestUsageDoesNotKeepResponseContent(t *testing.T) {
 	payload := `{"content":"secret-response","usage":{"input_tokens":1,"output_tokens":1}}`
-	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(payload)}, "application/json")
 	_ = readAll(t, body)
 
 	u := body.Usage()
@@ -266,7 +267,7 @@ func TestUsageDoesNotKeepResponseContent(t *testing.T) {
 // observe reads body to its end and returns the recorded usage.
 func observe(t *testing.T, contentType, payload string) usage.Usage {
 	t.Helper()
-	body := usage.Wrap(nopCloser{&oneByteReader{r: strings.NewReader(payload)}}, contentType)
+	body := usage.Wrap(t.Context(), nopCloser{&oneByteReader{r: strings.NewReader(payload)}}, contentType)
 	assert.Equal(t, payload, readAll(t, body))
 	return body.Usage()
 }
@@ -342,9 +343,48 @@ func TestReportedSeparatesZeroFromMissing(t *testing.T) {
 
 func TestOversizedUsageObjectIsSkipped(t *testing.T) {
 	payload := `{"usage":{"input_tokens":9,"extra":"` + strings.Repeat("x", usage.MaxParseBytes) + `"}}`
-	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json")
+	body := usage.Wrap(t.Context(), nopCloser{strings.NewReader(payload)}, "application/json")
 
 	assert.Equal(t, payload, readAll(t, body))
 	assert.False(t, body.Usage().Reported)
 	assert.Zero(t, body.Buffered())
+}
+
+func TestEOFAfterCallerLeftIsIncomplete(t *testing.T) {
+	// Cancelling the upstream request can look like a clean end.
+	ctx, cancel := context.WithCancel(t.Context())
+	body := usage.Wrap(ctx, nopCloser{strings.NewReader(`{"id":"1"`)}, "application/json")
+	cancel()
+
+	_ = readAll(t, body)
+
+	assert.True(t, body.Usage().Incomplete)
+}
+
+func TestCallerLeavingAfterTheEndStaysComplete(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	body := usage.Wrap(ctx, nopCloser{strings.NewReader(`{"id":"1"}`)}, "application/json")
+
+	_ = readAll(t, body)
+	cancel()
+
+	assert.False(t, body.Usage().Incomplete)
+}
+
+func TestPromptTokensAlreadyIncludeCacheTokens(t *testing.T) {
+	u := observe(t, "application/json", `{"usage":{"prompt_tokens":7010,"cache_creation_input_tokens":2000,"cache_read_input_tokens":5000,"completion_tokens":7}}`)
+
+	assert.Equal(t, int64(7010), u.InputTokens)
+	assert.Equal(t, int64(7017), u.TotalTokens)
+}
+
+func TestStreamWithoutFinalUsageIsIncomplete(t *testing.T) {
+	start := `data: {"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1}}}` + "\n\n"
+
+	u := observe(t, "text/event-stream", start+"event: error\n"+`data: {"type":"error","error":{"type":"overloaded_error"}}`+"\n\n")
+	assert.True(t, u.Reported)
+	assert.True(t, u.Incomplete)
+
+	u = observe(t, "text/event-stream", start+`data: {"type":"message_delta","usage":{"output_tokens":8}}`+"\n\n")
+	assert.False(t, u.Incomplete)
 }

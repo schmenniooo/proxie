@@ -199,6 +199,7 @@ type trip struct {
 	header http.Header
 	body   string
 	status string
+	shared bool
 }
 
 func roundTrip(t *testing.T, l *cache.Layer, ten config.Tenant, method, target, body string, header http.Header, oversize bool) trip {
@@ -233,7 +234,7 @@ func doTrip(ctx context.Context, l *cache.Layer, ten config.Tenant, method, targ
 	if err != nil {
 		return trip{status: res.Status}, err
 	}
-	return trip{code: res.Response.StatusCode, header: res.Response.Header.Clone(), body: string(b), status: res.Status}, nil
+	return trip{code: res.Response.StatusCode, header: res.Response.Header.Clone(), body: string(b), status: res.Status, shared: res.Shared}, nil
 }
 
 func TestLayerHitAndMiss(t *testing.T) {
