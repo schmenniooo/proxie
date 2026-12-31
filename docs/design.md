@@ -335,6 +335,39 @@ never share an entry.
 - Upstream breaks mid-stream: nothing is cached, the error is passed on.
 - Entries above the size limit are not stored. The stream continues unaffected.
 
+## Token counts
+
+`internal/usage` wraps the body of the response that goes back to the caller,
+whether it comes from the provider or from the cache. A cache hit therefore
+repeats the counts of the original response, although the provider was not
+called. Bytes pass through unchanged and unbuffered. Only numbers are kept: at
+most the usage object itself (64 KiB) is held while it is parsed.
+
+- JSON: the top-level `usage` object. A `usage` key inside the content, such
+  as a tool call argument, is ignored.
+- Streams: `usage` of a `data:` line, at the top level or inside `message`
+  (Anthropic `message_start`) or `response` (OpenAI Responses API). A later
+  figure replaces an earlier one.
+- Input tokens include Anthropic's `cache_creation_input_tokens` and
+  `cache_read_input_tokens`. OpenAI already counts cached tokens in
+  `prompt_tokens`, so they are not added to it.
+- `Reported` is false when the response carried no counts, for example an
+  OpenAI chat stream without `stream_options.include_usage`, or Gemini,
+  which is not parsed yet. The counts are then 0 but unknown.
+- `Incomplete` is true when the body was not read to a clean end: the caller
+  left, the upstream broke, or no response arrived. It is also true when an
+  Anthropic stream ends without its final counts, for example after an error
+  event.
+- `Repeated` is true when the request did not spend the tokens itself: a cache
+  hit, a shared response that another waiting caller already received, or a
+  method other than POST, which reads a stored result such as a finished
+  batch. Leave these out when adding up spent tokens.
+- Known limitation: spend is missing when no request receives the counts. That
+  is the case when every caller leaves a shared call before it finishes, and
+  for background or batch jobs, whose counts only appear in later GETs.
+
+The handler leaves the result on the Gin context (`server.UsageFrom`).
+
 ## Timeouts and limits
 
 | Setting | Default |
@@ -489,6 +522,7 @@ internal/logging/  slog setup, stdout plus optional rotated file
 internal/keygen/   canonicalization and cache key building
 internal/cache/    Cache interface and Redis implementation, hit/miss flow, coalescing
 internal/proxy/    reverse proxy to the tenant's upstream
+internal/usage/    token and byte counts of a response, without its content
 internal/auth/     proxie key check, admin token check, tenant lookup and
                    identity mapping (`tenant_id`, `agent_id`)
 internal/audit/    audit events, ring buffer, signed batches and heartbeats

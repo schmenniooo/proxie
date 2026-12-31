@@ -72,10 +72,12 @@ type Layer struct {
 
 // Outcome is one trip through the Layer. Response is nil when the error is
 // not. Status is set in both cases, so a caller that turns the error into
-// its own response can still label it.
+// its own response can still label it. Shared is set when another caller
+// already received this upstream response, so its cost is not counted twice.
 type Outcome struct {
 	Response *http.Response
 	Status   string
+	Shared   bool
 }
 
 // NewLayer returns a Layer. A nil logger uses slog.Default.

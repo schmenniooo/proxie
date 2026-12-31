@@ -418,3 +418,11 @@ func TestRequireProxieKeyFailsClosedWhenStoreIsDown(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, down.Code)
 	assert.NotContains(t, down.Body.String(), "store-key")
 }
+
+func TestUsageFromIsMissingWithoutProxiedResponse(t *testing.T) {
+	c := gin.CreateTestContextOnly(httptest.NewRecorder(), gin.New())
+
+	_, ok := server.UsageFrom(c)
+
+	assert.False(t, ok)
+}

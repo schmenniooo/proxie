@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"github.com/schmenniooo/proxie/internal/config"
 )
@@ -20,9 +21,11 @@ type sharedResponse struct {
 	status int
 	header http.Header
 	body   []byte
+	// owned is set by the first waiter that receives the response.
+	owned atomic.Bool
 }
 
-func (s sharedResponse) replay() *http.Response {
+func (s *sharedResponse) replay() *http.Response {
 	header := s.header.Clone()
 	if header == nil {
 		header = http.Header{}
@@ -71,12 +74,15 @@ func (l *Layer) coalesce(ctx context.Context, tenant config.Tenant, r *http.Requ
 		if handoff, ok := res.Val.(*streamHandoff); ok {
 			return l.finishStream(ctx, tenant, r, key, handoff)
 		}
-		shared, ok := res.Val.(sharedResponse)
+		shared, ok := res.Val.(*sharedResponse)
 		if !ok {
 			return Outcome{Status: Miss}, errors.New("coalesced upstream result is missing")
 		}
+		// The first waiter still here owns the upstream call, so its cost is
+		// counted once. That need not be the caller who started it.
+		taken := shared.owned.Swap(true)
 		// The caller writes this response and closes its body.
-		return Outcome{Response: shared.replay(), Status: Miss}, nil //nolint:bodyclose // caller closes
+		return Outcome{Response: shared.replay(), Status: Miss, Shared: taken}, nil //nolint:bodyclose // caller closes
 	}
 }
 
@@ -120,7 +126,7 @@ func (l *Layer) share(tenant config.Tenant, r *http.Request, key string) (any, e
 		return nil, fmt.Errorf("read upstream response: %w", err)
 	}
 	l.save(r.Context(), tenant, r, key, resp.StatusCode, stored, body)
-	return sharedResponse{status: resp.StatusCode, header: stored, body: body}, nil
+	return &sharedResponse{status: resp.StatusCode, header: stored, body: body}, nil
 }
 
 // save stores a 2xx body that fits in MaxEntryBytes. Anything else is left

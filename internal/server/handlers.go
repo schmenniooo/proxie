@@ -13,6 +13,7 @@ import (
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/proxy"
+	"github.com/schmenniooo/proxie/internal/usage"
 )
 
 // defaultBuiltInUpstreams are the hosts used for a provider prefix when the
@@ -117,6 +118,7 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 		}
 		if err != nil {
 			failed = true
+			c.Set(usageKey, usage.NoBody())
 			switch {
 			case errors.Is(err, proxy.ErrInvalidPath):
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid request path"})
@@ -133,6 +135,17 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 			}
 			return
 		}
+		// The wrapper sits outside the cache, so hits, misses and bypasses
+		// are counted the same way. Only a POST generates tokens: other
+		// methods read a stored result, such as a finished batch.
+		repeated := res.Status == cache.Hit || res.Shared || c.Request.Method != http.MethodPost
+		counted := usage.Wrap(ctx, res.Response.Body, res.Response.Header.Get("Content-Type"))
+		res.Response.Body = counted
+		defer func() {
+			u := counted.Usage()
+			u.Repeated = repeated
+			c.Set(usageKey, u)
+		}()
 		// WriteResponse closes the body too; closing twice is harmless and
 		// keeps the release visible here. The close after a full read is
 		// what stores a cacheable response.

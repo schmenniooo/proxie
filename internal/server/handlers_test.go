@@ -12,8 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
+	"github.com/schmenniooo/proxie/internal/config"
+	"github.com/schmenniooo/proxie/internal/server"
+	"github.com/schmenniooo/proxie/internal/usage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -782,4 +786,154 @@ func TestPassThroughRejectsDotSegments(t *testing.T) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	assert.Empty(t, c.path)
+}
+
+// serveUsage sends one POST through engine and returns the response and the
+// usage the handler left on the Gin context. A cut-off response panics with
+// http.ErrAbortHandler, which net/http would swallow.
+func serveUsage(t *testing.T, engine *gin.Engine) (*httptest.ResponseRecorder, usage.Usage, bool) {
+	t.Helper()
+	return serveUsageOf(t, engine, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"model":"m"}`))
+}
+
+func serveUsageOf(t *testing.T, engine *gin.Engine, req *http.Request) (*httptest.ResponseRecorder, usage.Usage, bool) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	c := gin.CreateTestContextOnly(w, engine)
+	c.Request = req
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				assert.Equal(t, http.ErrAbortHandler, rec)
+			}
+		}()
+		engine.HandleContext(c)
+	}()
+	u, ok := server.UsageFrom(c)
+	return w, u, ok
+}
+
+func TestProxyRecordsUsageForMissAndHit(t *testing.T) {
+	for contentType, payload := range map[string]string{
+		"application/json":  `{"usage":{"input_tokens":3,"output_tokens":4}}`,
+		"text/event-stream": "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
+	} {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			_, _ = io.WriteString(w, payload)
+		})
+		engine := newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0)
+		for _, want := range []string{cache.Miss, cache.Hit} {
+			w, u, ok := serveUsage(t, engine)
+
+			assert.Equal(t, want, w.Header().Get(cache.Header))
+			assert.Equal(t, payload, w.Body.String())
+			assert.True(t, ok)
+			assert.Equal(t, usage.Usage{InputTokens: 3, OutputTokens: 4, TotalTokens: 7, Bytes: int64(len(payload)), Reported: true, Repeated: want == cache.Hit}, u)
+		}
+	}
+}
+
+func TestProxyRecordsUsageWithoutCache(t *testing.T) {
+	var c captured
+	srv := httptest.NewServer(c.handler(http.StatusOK, `{"usage":{"input_tokens":3,"output_tokens":4}}`))
+	t.Cleanup(srv.Close)
+
+	_, u, ok := serveUsage(t, newPassThroughServer(t, discard(), srv.URL, defaultTimeout, defaultMaxRequestBytes, nil))
+
+	assert.True(t, ok)
+	assert.Equal(t, int64(7), u.TotalTokens)
+	assert.False(t, u.Incomplete)
+}
+
+func TestProxyRecordsIncompleteUsageOfBrokenStream(t *testing.T) {
+	piece := "data: {\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n"
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, piece)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	})
+
+	_, u, ok := serveUsage(t, newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0))
+
+	assert.True(t, ok)
+	assert.Equal(t, usage.Usage{InputTokens: 3, OutputTokens: 1, TotalTokens: 4, Bytes: int64(len(piece)), Incomplete: true, Reported: true}, u)
+}
+
+func TestProxyRecordsNoBodyOnUpstreamTimeout(t *testing.T) {
+	w, u, ok := serveUsage(t, newServerWithUpstream(t, discard(), sleepyUpstream(t, false), 50*time.Millisecond, defaultMaxRequestBytes))
+
+	assert.Equal(t, http.StatusGatewayTimeout, w.Code)
+	assert.True(t, ok)
+	assert.Equal(t, usage.NoBody(), u)
+}
+
+func TestProxyMarksUsageOfStoredResultsAsRepeated(t *testing.T) {
+	var c captured
+	engine := newServerWithUpstream(t, discard(), c.handler(http.StatusOK, `{"usage":{"total_tokens":1200}}`), defaultTimeout, defaultMaxRequestBytes)
+
+	_, u, _ := serveUsageOf(t, engine, newRequest(t, http.MethodGet, "/v1/openai/v1/responses/resp_1"))
+
+	assert.Equal(t, int64(1200), u.TotalTokens)
+	assert.True(t, u.Repeated)
+}
+
+// tripFunc is a RoundTripper made from a function.
+type tripFunc func(ctx context.Context) (cache.Outcome, error)
+
+func (f tripFunc) RoundTrip(ctx context.Context, _ config.Tenant, _ *http.Request, _ []byte, _ bool) (cache.Outcome, error) {
+	return f(ctx)
+}
+
+func newTripServer(t *testing.T, trips server.RoundTripper) *gin.Engine {
+	t.Helper()
+	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}}})
+	require.NoError(t, err)
+	return server.New(discard(), a, trips, defaultMaxRequestBytes, nil)
+}
+
+func TestProxyMarksUsageOfSharedCallAsRepeated(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		engine := newTripServer(t, tripFunc(func(context.Context) (cache.Outcome, error) {
+			body := io.NopCloser(strings.NewReader(`{"usage":{"total_tokens":5}}`))
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: body}
+			return cache.Outcome{Response: resp, Status: cache.Miss, Shared: shared}, nil
+		}))
+
+		_, u, ok := serveUsage(t, engine)
+
+		assert.True(t, ok)
+		assert.Equal(t, shared, u.Repeated)
+	}
+}
+
+// hangUpBody ends like a clean body, but only because the caller left.
+type hangUpBody struct {
+	io.Reader
+	leave context.CancelFunc
+}
+
+func (b hangUpBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err != nil {
+		b.leave()
+	}
+	return n, err
+}
+
+func (hangUpBody) Close() error { return nil }
+
+func TestProxyRecordsIncompleteUsageWhenCallerHangsUp(t *testing.T) {
+	ctx, leave := context.WithCancel(t.Context())
+	engine := newTripServer(t, tripFunc(func(context.Context) (cache.Outcome, error) {
+		body := hangUpBody{strings.NewReader(`{"content":"par`), leave}
+		return cache.Outcome{Response: &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: body}, Status: cache.Bypass}, nil
+	}))
+	req := newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{}`).WithContext(ctx)
+
+	_, u, ok := serveUsageOf(t, engine, req)
+
+	assert.True(t, ok)
+	assert.True(t, u.Incomplete)
 }

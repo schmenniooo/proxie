@@ -62,8 +62,12 @@ func TestLayerCoalescesIdenticalMisses(t *testing.T) {
 		synctest.Wait()
 
 		require.Equal(t, 1, calls, "concurrent identical misses share one upstream call")
+		owners := 0
 		for range n {
 			got := <-out
+			if !got.trip.shared {
+				owners++
+			}
 			require.NoError(t, got.err)
 			assert.Equal(t, http.StatusOK, got.trip.code)
 			assert.Equal(t, "shared-body", got.trip.body)
@@ -72,6 +76,7 @@ func TestLayerCoalescesIdenticalMisses(t *testing.T) {
 			assert.Equal(t, "application/json", got.trip.header.Get("Content-Type"))
 			assert.Equal(t, "r1", got.trip.header.Get("X-Request-Id"))
 		}
+		assert.Equal(t, 1, owners, "one caller owns the upstream call")
 		assert.Equal(t, 1, fwd.callCount())
 		assert.Equal(t, 1, c.count())
 
@@ -130,12 +135,17 @@ func TestLayerFlightIgnoresCallerCancel(t *testing.T) {
 		release()
 		synctest.Wait()
 
+		owners := 0
 		for range waiters {
 			got := <-out
 			require.NoError(t, got.err)
+			if !got.trip.shared {
+				owners++
+			}
 			assert.Equal(t, "kept", got.trip.body)
 			assert.Equal(t, cache.Miss, got.trip.status)
 		}
+		assert.Equal(t, 1, owners, "a waiter owns the call its starter left")
 		assert.Equal(t, 1, fwd.callCount())
 		assert.Equal(t, 1, c.count())
 
