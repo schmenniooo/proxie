@@ -16,10 +16,10 @@ func TestConfigText(t *testing.T) {
 	code, stdout, _ := run(t.Context(), "config", "--addr", ":9000")
 
 	assert.Equal(t, 0, code)
-	assert.Contains(t, stdout, "tenants.acme.keys          1\n")
-	assert.Contains(t, stdout, "tenants.acme.upstream_url  https://api.example.com\n")
-	assert.Contains(t, stdout, "addr                       :9000\n", "flags win over env vars")
-	assert.Contains(t, stdout, "key_headers                content-type,anthropic-version,anthropic-beta\n")
+	assert.Contains(t, stdout, "tenants.acme.keys            1\n")
+	assert.Contains(t, stdout, "tenants.acme.upstream_url    https://api.example.com\n")
+	assert.Contains(t, stdout, "addr                         :9000\n", "flags win over env vars")
+	assert.Contains(t, stdout, "key_headers                  content-type,anthropic-version,anthropic-beta\n")
 }
 
 func TestConfigJSON(t *testing.T) {
@@ -42,13 +42,14 @@ func TestConfigMasksSecrets(t *testing.T) {
 		"PROXIE_REDIS_PASSWORD":  "envsecret",
 		"PROXIE_API_KEY_ACME":    "keysecret1,keysecret2",
 		"PROXIE_ADMIN_API_TOKEN": "admintokensecret",
+		"PROXIE_AUDIT_HOST_KEY":  "hostkeysecret9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
 	})
 
 	for _, args := range [][]string{{"config"}, {"config", "--json"}} {
 		code, stdout, _ := run(t.Context(), args...)
 
 		assert.Equal(t, 0, code)
-		for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret", "admintokensecret"} {
+		for _, secret := range []string{"upstreamsecret", "querysecret", "urlsecret", "envsecret", "keysecret", "admintokensecret", "hostkeysecret"} {
 			assert.NotContains(t, stdout, secret)
 		}
 		assert.Contains(t, stdout, "admin_api_token_set")

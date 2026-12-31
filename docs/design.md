@@ -207,9 +207,50 @@ to the same tenant and agent. When audit is on, each store row is one
 caller app.
 
 When `PROXIE_AUDIT_ENABLED` is true, startup requires
-`PROXIE_AUDIT_BACKEND_URL`, `PROXIE_AUDIT_INGEST_KEY` and
-`PROXIE_TENANT_STORE_URL`, and reports every missing or invalid value
-together. The ingest key is environment only and is never logged.
+`PROXIE_AUDIT_BACKEND_URL`, `PROXIE_AUDIT_BACKEND_API_TOKEN` and
+`PROXIE_TENANT_STORE_URL` and a host key, and reports every missing or
+invalid value together. The backend API token is environment only and is never
+logged.
+
+### Sending audit events
+
+`internal/audit` queues events in a ring buffer and sends them to the audit
+backend in signed batches. `Emit` never blocks a request.
+
+- The Ed25519 host key comes from `PROXIE_AUDIT_HOST_KEY_FILE` (mode 0600),
+  `PROXIE_AUDIT_HOST_KEY`, or the systemd credential `audit-host-key`, in
+  that order. A systemd credential may be group readable, because systemd
+  grants a service user access that way. The key is never logged.
+- The public key is registered at startup. A failed registration is retried
+  with backoff until the backend accepts the key, or accepts a batch or
+  heartbeat signed with it. It is registered again when the backend answers
+  `401` or `403`, or rejects both an event and a heartbeat.
+- Sequence numbers count per tenant and agent and start at 1 in every epoch, a
+  random id made at each start. Batches carry the range of each agent, and
+  heartbeats the last number of each agent.
+- Signatures are Ed25519 over `audit:<type>`, a zero byte and these fields, one
+  per line. Batch: the hashes of `events`, `gaps` and `ranges`, then `epoch`,
+  `ts_host`, `key_id`. Heartbeat: `binary_hash`, the hash of `last_seqs`, then
+  `epoch`, `ts_host`, `key_id`. A hash is the hex SHA-256 of the list as
+  canonical JSON: sorted keys, no whitespace, strings escaped as in RFC 8785.
+  An empty list is `[]`. Test vectors are in
+  `internal/audit/testdata/vectors-v0`.
+- A full buffer drops events, counts them and records a gap (tenant, agent
+  and sequence range). Gaps go out in requests of their own, up to 64 of one
+  tenant each, and are kept until the backend accepts them, so a rejected gap
+  affects neither events nor other tenants. Touching ranges are merged. Rejected
+  gaps of an agent are merged into one, and an agent has at most 64 pending
+  gaps; beyond that the oldest are merged. `dropped` is then smaller than the
+  range, because delivered events lie in between.
+- A failed send is retried with backoff (100ms up to 5s). If the backend
+  rejects the content of a batch (`400`, `413` or `422`) once the key
+  is known, proxie halves the batch until the event at fault is alone and
+  records only that event as a gap. Later events and other tenants are not
+  affected. `409` means the backend already has an event: it is found the same
+  way and counts as sent. Redirects are not followed. They and `401`, `403` and
+  `404` are retried, because an operator can correct them.
+- Method, path and model are cut to 32, 2048 and 256 bytes.
+- A signed heartbeat goes out every `PROXIE_AUDIT_HEARTBEAT_INTERVAL`.
 
 ## Cache key
 
@@ -311,12 +352,15 @@ All values are configurable by env var.
 Environment variables, wrapped in one config struct. Names below are the
 proposal and may be adjusted while building.
 
+Audit settings have their own [table](#audit-settings).
+
 The config struct is also the flag set of the CLI (Kong struct tags): every
 variable below except the per-tenant ones has a flag of the same name in
 kebab case (`PROXIE_CACHE_TTL` is `--cache-ttl`, `PROXIE_LOG_FILE` is
 `--log-file`). A flag wins over its variable, which wins over the default.
-Tenant keys, per-tenant upstream URLs, `PROXIE_ADMIN_API_TOKEN` and
-`PROXIE_AUDIT_INGEST_KEY` are env only: a secret on a command line would
+Tenant keys, per-tenant upstream URLs, `PROXIE_ADMIN_API_TOKEN`,
+`PROXIE_AUDIT_BACKEND_API_TOKEN`, `PROXIE_AUDIT_HOST_KEY` and
+`PROXIE_AUDIT_REGISTER_TOKEN` are env only: a secret on a command line would
 show up in the process list.
 
 | Variable | Meaning | Default |
@@ -335,21 +379,38 @@ show up in the process list.
 | `PROXIE_ADDR` | Proxy listen address | `:8080` |
 | `PROXIE_ADMIN_API_TOKEN` | Admin listener token, sent as `X-Proxie-Admin-Token`. Not a tenant key: it authorizes every admin endpoint. Env only | required |
 | `PROXIE_ADMIN_ADDR` | Admin listen address. Do not expose it publicly | `:9090` |
-| `PROXIE_TENANT_STORE_URL` | Postgres URL of the read-only caller directory, including username and password (`postgres://user:password@host:5432/db`). URL-encode special characters in the password. Unused when audit is off | required when audit is enabled |
 | `PROXIE_UPSTREAM_TIMEOUT` | Upstream, non-streaming, total | `120s` |
 | `PROXIE_STREAM_FIRST_BYTE_TIMEOUT` | Upstream, streaming, time to first piece | `30s` |
 | `PROXIE_STREAM_IDLE_TIMEOUT` | Upstream, streaming, max silence between pieces | `30s` |
 | `PROXIE_REDIS_TIMEOUT` | Redis operation. Ignored when the cache is disabled | `200ms` |
-| `PROXIE_SHUTDOWN_TIMEOUT` | Time in-flight requests get to finish on SIGINT/SIGTERM | `25s` |
+| `PROXIE_SHUTDOWN_TIMEOUT` | Total time for in-flight requests, and pending audit events when audit is on, to finish on SIGINT/SIGTERM | `25s` |
 | `PROXIE_LOG_LEVEL` | `debug`, `info`, `warn` or `error` | `info` |
 | `PROXIE_LOG_FORMAT` | `json` or `text` | `json` |
 | `PROXIE_LOG_FILE` | Optional log file, written in addition to stdout | empty |
 | `PROXIE_LOG_FILE_MAX_MB` | Rotate the log file at this size | `100` |
 | `PROXIE_LOG_FILE_MAX_BACKUPS` | Rotated log files to keep (`0` keeps all) | `5` |
 | `PROXIE_LOG_FILE_MAX_AGE_DAYS` | Delete rotated log files older than this (`0` keeps them) | `14` |
-| `PROXIE_AUDIT_ENABLED` | Require the audit backend URL, ingest key and tenant store URL. Callers then come from Postgres. Local `task run` leaves this off | `false` |
+
+### Audit settings
+
+Everything audit mode needs. All of it is unused while `PROXIE_AUDIT_ENABLED`
+is `false`. With audit on, set the backend URL, the backend API token, the tenant
+store URL and one host key source; the rest has defaults. The backend URL is
+where events are sent. The tenant store is where callers are looked up on
+every request, so the two are separate.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `PROXIE_AUDIT_ENABLED` | Require the audit backend URL, its API token and tenant store URL. Callers then come from Postgres. Local `task run` leaves this off | `false` |
+| `PROXIE_TENANT_STORE_URL` | Postgres URL of the read-only caller directory, including username and password (`postgres://user:password@host:5432/db`). URL-encode special characters in the password. Unused when audit is off | required when audit is enabled |
 | `PROXIE_AUDIT_BACKEND_URL` | Audit backend base URL (`http`/`https`) | required when audit is enabled |
-| `PROXIE_AUDIT_INGEST_KEY` | Credential for the audit backend. Env only | required when audit is enabled |
+| `PROXIE_AUDIT_BACKEND_API_TOKEN` | Credential for the audit backend. Env only | required when audit is enabled |
+| `PROXIE_AUDIT_HOST_KEY_FILE` | File with the Ed25519 host private key, mode 0600 | one host key source is required when audit is enabled |
+| `PROXIE_AUDIT_HOST_KEY` | The host private key itself (hex, base64 or PEM). Env only. For platforms without secret files, such as Railway | empty |
+| `PROXIE_AUDIT_REGISTER_TOKEN` | Optional one-time token for registering the host key. Env only | empty |
+| `PROXIE_AUDIT_BUFFER_SIZE` | Ring buffer capacity in events | `1024` |
+| `PROXIE_AUDIT_BATCH_SIZE` | Max events in one signed batch. Never more than the buffer size | `32` |
+| `PROXIE_AUDIT_HEARTBEAT_INTERVAL` | Time between signed heartbeats | `15s` |
 
 Startup fails and lists every missing or invalid variable at once. Only a
 value that cannot be parsed at all (for example `PROXIE_CACHE_TTL=soon`) is
@@ -375,12 +436,15 @@ No command prints prompts, bodies or keys.
 On SIGINT or SIGTERM proxie stops accepting connections on the proxy and
 admin listeners and gives in-flight requests up to `PROXIE_SHUTDOWN_TIMEOUT`
 to finish, then closes the rest. The default of 25s fits inside the 30s
-grace period of Kubernetes and ECS. A second signal stops the process at
-once. One listener dying stops the other as well.
+grace period of Kubernetes and ECS. With audit on, the last fifth of that
+time is reserved for sending pending audit events, plus whatever the requests
+did not use, so requests get 20s of the default. A second signal stops the
+process at once. One listener dying stops the other as well.
 
 ## Observability
 
-- Structured logging with `log/slog`, JSON by default. Prompts, bodies,
+- Structured logging with `log/slog`, JSON by default. JSON lines carry the
+  text as `message` and the level in lower case, as Railway expects. Prompts, bodies,
   headers, query strings and keys are never logged. The access log records
   method, path, status, latency and size.
 - Logs always go to stdout (containers, `awslogs`, `kubectl logs`). With
@@ -427,6 +491,7 @@ internal/cache/    Cache interface and Redis implementation, hit/miss flow, coal
 internal/proxy/    reverse proxy to the tenant's upstream
 internal/auth/     proxie key check, admin token check, tenant lookup and
                    identity mapping (`tenant_id`, `agent_id`)
+internal/audit/    audit events, ring buffer, signed batches and heartbeats
 internal/tenants/  read-only Postgres caller store and the env or store directory
 ```
 

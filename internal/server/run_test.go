@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,6 +130,58 @@ func TestRunAllFinishesInFlightRequestsOnBothListeners(t *testing.T) {
 	assert.Equal(t, "done", <-bodies)
 	assert.Equal(t, "done", <-bodies)
 	require.NoError(t, <-runErr)
+}
+
+func TestRunAllDrainsWithinTheShutdownTimeout(t *testing.T) {
+	const timeout = time.Second
+	ln := listen(t)
+	arrived, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	ctx, cancel := context.WithCancel(t.Context())
+	var left time.Duration
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- server.RunAll(ctx, []server.Endpoint{
+			{Listener: ln, Handler: slowHandler(arrived, release)},
+		}, slog.New(slog.DiscardHandler), timeout, func(ctx context.Context) {
+			deadline, _ := ctx.Deadline()
+			left = time.Until(deadline)
+			<-ctx.Done()
+		})
+	}()
+	go func() { _, _ = get(t.Context(), "http://"+ln.Addr().String()) }()
+	<-arrived
+
+	start := time.Now()
+	cancel()
+	require.ErrorIs(t, <-runErr, context.DeadlineExceeded) // the stuck request
+
+	assert.Positive(t, left)
+	assert.Less(t, time.Since(start), timeout+timeout/2)
+}
+
+func TestRunAllDrainsAfterCutOffHandlersFinished(t *testing.T) {
+	ln := listen(t)
+	arrived := make(chan struct{})
+	var finished, seen atomic.Bool
+	handler := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(arrived)
+		<-r.Context().Done() // the connection was cut
+		time.Sleep(30 * time.Millisecond)
+		finished.Store(true)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- server.RunAll(ctx, []server.Endpoint{{Listener: ln, Handler: handler}},
+			slog.New(slog.DiscardHandler), time.Second, func(context.Context) { seen.Store(finished.Load()) })
+	}()
+	go func() { _, _ = get(t.Context(), "http://"+ln.Addr().String()) }()
+	<-arrived
+	cancel()
+
+	require.ErrorIs(t, <-runErr, context.DeadlineExceeded)
+	assert.True(t, seen.Load(), "the drain must see what the handler left behind")
 }
 
 func TestRunAllStopsTheOtherWhenOneListenerFails(t *testing.T) {

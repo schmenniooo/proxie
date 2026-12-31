@@ -36,7 +36,17 @@ var hopHeaders = []string{
 // (also with ";" parameters, like "..;") or a backslash. Upstream servers
 // may resolve those to a path outside the upstream base path, so such
 // requests are not sent.
-var ErrInvalidPath = errors.New("request path must not contain dot segments or backslashes")
+var ErrInvalidPath error = invalidPathError{}
+
+type invalidPathError struct{}
+
+func (invalidPathError) Error() string {
+	return "request path must not contain dot segments or backslashes"
+}
+
+// InvalidRequest tells audit.ErrorClass that the caller is at fault. audit
+// cannot import this package.
+func (invalidPathError) InvalidRequest() bool { return true }
 
 // Options configures a Forwarder.
 type Options struct {

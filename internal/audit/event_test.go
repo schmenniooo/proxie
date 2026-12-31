@@ -114,6 +114,15 @@ func TestSerializedEventOmitsPromptsHeadersKeysAndQuery(t *testing.T) {
 	}, keys(meta))
 }
 
+func TestNewEventLimitsCallerControlledStrings(t *testing.T) {
+	long := strings.Repeat("a", 255) + strings.Repeat("ä", 1<<20)
+	ev := audit.NewEvent(audit.Fields{Method: long, Path: "/" + long, Model: long})
+
+	assert.Equal(t, strings.Repeat("a", 255), ev.Meta.Model, "a character is never cut in half")
+	assert.LessOrEqual(t, len(ev.Meta.Path), 2048)
+	assert.LessOrEqual(t, len(ev.Meta.Method), 32)
+}
+
 func TestNewEventIDsAreUnique(t *testing.T) {
 	a := audit.NewEvent(audit.Fields{TenantID: "t", AgentID: "a"})
 	b := audit.NewEvent(audit.Fields{TenantID: "t", AgentID: "a"})

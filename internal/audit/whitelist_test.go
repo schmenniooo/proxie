@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/schmenniooo/proxie/internal/audit"
+	"github.com/schmenniooo/proxie/internal/proxy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,6 +31,11 @@ func TestModelFromBodyMissingOrUnreadableIsEmpty(t *testing.T) {
 	} {
 		assert.Empty(t, audit.ModelFromBody(body, false), "%q", body)
 	}
+}
+
+func TestModelFromBodyMatchesTheKeyExactly(t *testing.T) {
+	assert.Equal(t, "real", audit.ModelFromBody([]byte(`{"model":"real","Model":"spoofed"}`), false))
+	assert.Empty(t, audit.ModelFromBody([]byte(`{"MODEL":"spoofed"}`), false))
 }
 
 func TestModelFromBodyOversizeIsEmpty(t *testing.T) {
@@ -55,4 +61,9 @@ func TestErrorClassTimeoutAndUnreachable(t *testing.T) {
 	assert.Equal(t, audit.ErrorTimeout, audit.ErrorClass(context.DeadlineExceeded))
 	assert.Equal(t, audit.ErrorTimeout, audit.ErrorClass(fmt.Errorf("upstream: %w", context.DeadlineExceeded)))
 	assert.Equal(t, audit.ErrorUnreachable, audit.ErrorClass(errors.New("connection refused")))
+}
+
+func TestErrorClassDoesNotBlameTheUpstreamForTheCaller(t *testing.T) {
+	assert.Equal(t, audit.ErrorCanceled, audit.ErrorClass(fmt.Errorf("upstream post: %w", context.Canceled)))
+	assert.Equal(t, audit.ErrorInvalidRequest, audit.ErrorClass(fmt.Errorf("forward: %w", proxy.ErrInvalidPath)))
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/schmenniooo/proxie/internal/config"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -38,9 +39,27 @@ func New(cfg config.Log, stdout io.Writer) (*slog.Logger, io.Closer, error) {
 	if cfg.Format == "text" {
 		handler = slog.NewTextHandler(out, opts)
 	} else {
+		opts.ReplaceAttr = platformKeys
 		handler = slog.NewJSONHandler(out, opts)
 	}
 	return slog.New(handler), closer, nil
+}
+
+// platformKeys writes the message as "message" and the level in lower case,
+// the form log platforms such as Railway read from JSON logs.
+func platformKeys(groups []string, a slog.Attr) slog.Attr {
+	if len(groups) > 0 {
+		return a
+	}
+	switch a.Key {
+	case slog.MessageKey:
+		a.Key = "message"
+	case slog.LevelKey:
+		if level, ok := a.Value.Any().(slog.Level); ok {
+			a.Value = slog.StringValue(strings.ToLower(level.String()))
+		}
+	}
+	return a
 }
 
 // checkWritable fails early if the log file cannot be written, instead of

@@ -96,15 +96,16 @@ func TestServeAdminListenErrorReleasesProxyPort(t *testing.T) {
 
 func TestServeAuditModeFailsWhenStoreUnreachable(t *testing.T) {
 	env := map[string]string{
-		"PROXIE_CACHE_ENABLED":     "false",
-		"PROXIE_UPSTREAM_URL":      "https://api.example.com",
-		"PROXIE_ADMIN_API_TOKEN":   "admin-secret",
-		"PROXIE_AUDIT_ENABLED":     "true",
-		"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
-		"PROXIE_AUDIT_INGEST_KEY":  "ingest-secret",
-		"PROXIE_TENANT_STORE_URL":  "postgres://proxie:storesecret@127.0.0.1:1/proxie?sslmode=disable",
-		"PROXIE_ADDR":              "127.0.0.1:0",
-		"PROXIE_ADMIN_ADDR":        "127.0.0.1:0",
+		"PROXIE_CACHE_ENABLED":           "false",
+		"PROXIE_UPSTREAM_URL":            "https://api.example.com",
+		"PROXIE_ADMIN_API_TOKEN":         "admin-secret",
+		"PROXIE_AUDIT_ENABLED":           "true",
+		"PROXIE_AUDIT_BACKEND_URL":       "https://audit.example.com",
+		"PROXIE_AUDIT_BACKEND_API_TOKEN": "ingest-secret",
+		"PROXIE_AUDIT_HOST_KEY":          "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+		"PROXIE_TENANT_STORE_URL":        "postgres://proxie:storesecret@127.0.0.1:1/proxie?sslmode=disable",
+		"PROXIE_ADDR":                    "127.0.0.1:0",
+		"PROXIE_ADMIN_ADDR":              "127.0.0.1:0",
 	}
 	setEnv(t, env)
 

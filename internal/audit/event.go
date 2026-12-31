@@ -13,6 +13,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -26,6 +27,11 @@ const (
 
 	// TypeHTTPRequest is the event type of one proxied HTTP request.
 	TypeHTTPRequest = "http_request"
+
+	// Limits in bytes of the strings a caller controls.
+	maxMethodLen = 32
+	maxPathLen   = 2048
+	maxModelLen  = 256
 )
 
 // TokenUsage is the token volume of a response. Only the counts are
@@ -89,7 +95,8 @@ type Fields struct {
 
 // NewEvent builds an event from f. Each field is copied on its own.
 // A zero Time becomes the current UTC time. The event id is a lowercase
-// UUID. Source is always proxy.
+// UUID. Source is always proxy. Method, path and model come from the caller and
+// are cut to a fixed length, because events wait in memory.
 func NewEvent(f Fields) Event {
 	ts := f.Time
 	if ts.IsZero() {
@@ -103,11 +110,11 @@ func NewEvent(f Fields) Event {
 		Type:     TypeHTTPRequest,
 		TSHost:   formatTS(ts),
 		Meta: Meta{
-			Method:     f.Method,
-			Path:       PathWithoutQuery(f.Path),
+			Method:     bounded(f.Method, maxMethodLen),
+			Path:       bounded(PathWithoutQuery(f.Path), maxPathLen),
 			DestHost:   f.DestHost,
 			Provider:   f.Provider,
-			Model:      f.Model,
+			Model:      bounded(f.Model, maxModelLen),
 			Status:     f.Status,
 			Bytes:      f.Bytes,
 			DurationMS: f.Duration.Milliseconds(),
@@ -154,6 +161,15 @@ func (e Event) Marshal() ([]byte, error) {
 		},
 	}
 	return json.Marshal(out)
+}
+
+// bounded returns at most limit bytes of s without cutting a character in half.
+// The result is a copy, so it does not keep a long s in memory.
+func bounded(s string, limit int) string {
+	if len(s) > limit {
+		s = strings.ToValidUTF8(s[:limit], "")
+	}
+	return strings.Clone(s)
 }
 
 func formatTS(t time.Time) string {

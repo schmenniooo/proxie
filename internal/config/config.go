@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/alecthomas/kong"
+	"github.com/schmenniooo/proxie/internal/audit"
 )
 
 // DefaultKeyHeaders is the header allow-list used for the cache key when
@@ -73,17 +74,7 @@ type Config struct {
 
 	Log Log `embed:"" prefix:"log-" group:"Logging"`
 
-	// AuditEnabled turns on the audit backend settings and the Postgres
-	// caller directory. When false, AuditBackendURL, AuditIngestKey and
-	// TenantStoreURL may stay unset, and callers come from the environment.
-	AuditEnabled bool `name:"audit-enabled" env:"PROXIE_AUDIT_ENABLED" default:"false" help:"Require the audit backend URL, ingest key and tenant store URL."`
-
-	// AuditBackendURL is the ingest endpoint of the audit backend.
-	AuditBackendURL URL `name:"audit-backend-url" env:"PROXIE_AUDIT_BACKEND_URL" placeholder:"URL" help:"Audit backend base URL (http/https). Required when audit is enabled."`
-
-	// AuditIngestKey authenticates this process to the audit backend.
-	// Env only, so it never appears on the command line.
-	AuditIngestKey string `kong:"-"`
+	Audit Audit `embed:"" prefix:"audit-" group:"Audit"`
 
 	// Tenants maps the lowercased tenant name to its settings. Complete
 	// fills it from the PROXIE_API_KEY_<TENANT> variables when audit is
@@ -102,6 +93,47 @@ type Log struct {
 	FileMaxMB      int    `name:"file-max-mb" env:"PROXIE_LOG_FILE_MAX_MB" default:"100" help:"Rotate the log file at this size."`
 	FileMaxBackups int    `name:"file-max-backups" env:"PROXIE_LOG_FILE_MAX_BACKUPS" default:"5" help:"Rotated log files to keep (0 keeps all)."`
 	FileMaxAgeDays int    `name:"file-max-age-days" env:"PROXIE_LOG_FILE_MAX_AGE_DAYS" default:"14" help:"Delete rotated log files older than this (0 keeps them)."`
+}
+
+// Audit configures the audit events and the backend they are sent to.
+type Audit struct {
+	// Enabled turns on the audit backend settings and the Postgres
+	// caller directory. When false, the other settings here and
+	// Config.TenantStoreURL may stay unset, and callers come from the environment.
+	Enabled bool `name:"enabled" env:"PROXIE_AUDIT_ENABLED" default:"false" help:"Require the audit backend URL, its API token and tenant store URL."`
+
+	// BackendURL is the ingest endpoint of the audit backend.
+	BackendURL URL `name:"backend-url" env:"PROXIE_AUDIT_BACKEND_URL" placeholder:"URL" help:"Audit backend base URL (http/https). Required when audit is enabled."`
+
+	// BackendAPIToken authenticates this process to the audit backend.
+	// Env only, so it never appears on the command line.
+	BackendAPIToken string `kong:"-"`
+
+	// HostKeyFile is the path of the Ed25519 host private key.
+	// The file must be mode 0600. The key itself is never logged.
+	HostKeyFile string `name:"host-key-file" env:"PROXIE_AUDIT_HOST_KEY_FILE" placeholder:"PATH" help:"File holding the Ed25519 audit host private key (mode 0600). Required when audit is enabled unless PROXIE_AUDIT_HOST_KEY or the systemd credential audit-host-key is set."`
+
+	// HostKey is the Ed25519 host private key (hex seed, hex key,
+	// base64 or PEM). Env only, so it never appears on the command line.
+	HostKey string `kong:"-"`
+
+	// HostKeyCredential is set when the host key comes from the systemd
+	// credential audit-host-key instead of the two settings above.
+	HostKeyCredential bool `kong:"-"`
+
+	// RegisterToken is an optional one-time token for host key
+	// registration. Env only.
+	RegisterToken string `kong:"-"`
+
+	// BufferSize is the ring buffer capacity. Overflow drops the
+	// oldest event and records a gap instead of blocking.
+	BufferSize int `name:"buffer-size" env:"PROXIE_AUDIT_BUFFER_SIZE" default:"1024" help:"Audit ring buffer capacity. Overflow drops events and records a gap."`
+
+	// BatchSize is how many events one signed batch holds.
+	BatchSize int `name:"batch-size" env:"PROXIE_AUDIT_BATCH_SIZE" default:"32" help:"Max events in one signed audit batch."`
+
+	// HeartbeatInterval is how often a signed heartbeat is sent.
+	HeartbeatInterval time.Duration `name:"heartbeat-interval" env:"PROXIE_AUDIT_HEARTBEAT_INTERVAL" default:"15s" help:"Interval between signed audit heartbeats."`
 }
 
 // Tenant is one caller of proxie, identified by its proxie keys.
@@ -179,9 +211,15 @@ func (c Config) LogValue() slog.Value {
 		slog.String("admin_addr", c.AdminAddr),
 		slog.String("tenant_store_url", redactURL(c.TenantStoreURL.URL)),
 		slog.Bool("admin_api_token_set", c.AdminAPIToken != ""),
-		slog.Bool("audit_enabled", c.AuditEnabled),
-		slog.String("audit_backend_url", redactURL(c.AuditBackendURL.URL)),
-		slog.Bool("audit_ingest_key_set", c.AuditIngestKey != ""),
+		slog.Bool("audit_enabled", c.Audit.Enabled),
+		slog.String("audit_backend_url", redactURL(c.Audit.BackendURL.URL)),
+		slog.Bool("audit_backend_api_token_set", c.Audit.BackendAPIToken != ""),
+		slog.String("audit_host_key_file", c.Audit.HostKeyFile),
+		slog.Bool("audit_host_key_set", c.Audit.HostKey != "" || c.Audit.HostKeyFile != "" || c.Audit.HostKeyCredential),
+		slog.Bool("audit_register_token_set", c.Audit.RegisterToken != ""),
+		slog.Int("audit_buffer_size", c.Audit.BufferSize),
+		slog.Int("audit_batch_size", c.Audit.BatchSize),
+		slog.String("audit_heartbeat_interval", c.Audit.HeartbeatInterval.String()),
 		slog.String("upstream_timeout", c.UpstreamTimeout.String()),
 		slog.String("stream_first_byte_timeout", c.StreamFirstByteTimeout.String()),
 		slog.String("stream_idle_timeout", c.StreamIdleTimeout.String()),
@@ -244,7 +282,7 @@ func (c *Config) Complete(environ []string) error {
 	}
 	v := &validator{vars: vars}
 
-	if c.AuditEnabled {
+	if c.Audit.Enabled {
 		c.Tenants = map[string]Tenant{}
 		v.requiredWhenAudit("TenantStoreURL", c.TenantStoreURL, "postgres", "postgresql")
 	} else {
@@ -260,10 +298,11 @@ func (c *Config) Complete(environ []string) error {
 	c.KeyHeaders = cleanList(c.KeyHeaders, true)
 
 	durations := map[string]time.Duration{
-		"UpstreamTimeout":        c.UpstreamTimeout,
-		"StreamFirstByteTimeout": c.StreamFirstByteTimeout,
-		"StreamIdleTimeout":      c.StreamIdleTimeout,
-		"ShutdownTimeout":        c.ShutdownTimeout,
+		"UpstreamTimeout":         c.UpstreamTimeout,
+		"StreamFirstByteTimeout":  c.StreamFirstByteTimeout,
+		"StreamIdleTimeout":       c.StreamIdleTimeout,
+		"ShutdownTimeout":         c.ShutdownTimeout,
+		"Audit.HeartbeatInterval": c.Audit.HeartbeatInterval,
 	}
 	if c.CacheEnabled {
 		durations["CacheTTL"] = c.CacheTTL
@@ -275,12 +314,14 @@ func (c *Config) Complete(environ []string) error {
 		}
 	}
 	v.minimum("MaxRequestBytes", c.MaxRequestBytes, 1)
+	v.minimum("Audit.BufferSize", int64(c.Audit.BufferSize), 1)
+	v.minimum("Audit.BatchSize", int64(c.Audit.BatchSize), 1)
 	if c.CacheEnabled {
 		v.minimum("MaxEntryBytes", c.MaxEntryBytes, 1)
 	}
 	v.addr("Addr", c.Addr)
 	v.addr("AdminAddr", c.AdminAddr)
-	if !c.AuditEnabled && (c.TenantStoreURL.URL != nil || c.TenantStoreURL.invalid) {
+	if !c.Audit.Enabled && (c.TenantStoreURL.URL != nil || c.TenantStoreURL.invalid) {
 		v.checkURL(label("TenantStoreURL"), c.TenantStoreURL, "postgres", "postgresql")
 	}
 
@@ -305,6 +346,8 @@ func label(field string) string {
 	t, prefix := reflect.TypeFor[Config](), ""
 	if name, ok := strings.CutPrefix(field, "Log."); ok {
 		t, prefix, field = reflect.TypeFor[Log](), "log-", name
+	} else if name, ok := strings.CutPrefix(field, "Audit."); ok {
+		t, prefix, field = reflect.TypeFor[Audit](), "audit-", name
 	}
 	f, ok := t.FieldByName(field)
 	if !ok {
@@ -369,32 +412,58 @@ func (v *validator) checkURL(name string, u URL, schemes ...string) bool {
 
 // audit loads the audit settings. They are required together when audit is
 // enabled, and Complete reports every missing or invalid one at once. The
-// ingest key is environment only. Errors never repeat a key or a URL.
+// backend API token is environment only. Errors never repeat a key or a URL.
 func (v *validator) audit(c *Config) {
-	c.AuditIngestKey = strings.TrimSpace(v.vars["PROXIE_AUDIT_INGEST_KEY"])
-	if !c.AuditEnabled {
-		if c.AuditBackendURL.URL != nil || c.AuditBackendURL.invalid {
-			v.checkURL(label("AuditBackendURL"), c.AuditBackendURL, "http", "https")
+	c.Audit.BackendAPIToken = strings.TrimSpace(v.vars["PROXIE_AUDIT_BACKEND_API_TOKEN"])
+	c.Audit.HostKey = strings.TrimSpace(v.vars["PROXIE_AUDIT_HOST_KEY"])
+	c.Audit.RegisterToken = strings.TrimSpace(v.vars["PROXIE_AUDIT_REGISTER_TOKEN"])
+	c.Audit.HostKeyFile = strings.TrimSpace(c.Audit.HostKeyFile)
+	if !c.Audit.Enabled {
+		if c.Audit.BackendURL.URL != nil || c.Audit.BackendURL.invalid {
+			v.checkURL(label("Audit.BackendURL"), c.Audit.BackendURL, "http", "https")
 		}
 		return
 	}
-	if c.AuditBackendURL.URL == nil && !c.AuditBackendURL.invalid {
-		v.fail(label("AuditBackendURL"), "required when audit is enabled")
+	if c.Audit.BackendURL.URL == nil && !c.Audit.BackendURL.invalid {
+		v.fail(label("Audit.BackendURL"), "required when audit is enabled")
 	} else {
-		v.checkURL(label("AuditBackendURL"), c.AuditBackendURL, "http", "https")
+		v.checkURL(label("Audit.BackendURL"), c.Audit.BackendURL, "http", "https")
 	}
-	const ingest = "PROXIE_AUDIT_INGEST_KEY"
-	if c.AuditIngestKey == "" {
-		v.fail(ingest, "required when audit is enabled")
+	const token = "PROXIE_AUDIT_BACKEND_API_TOKEN"
+	if c.Audit.BackendAPIToken == "" {
+		v.fail(token, "required when audit is enabled")
+	}
+	if c.Audit.HostKey == "" && c.Audit.HostKeyFile == "" {
+		c.Audit.HostKeyCredential = audit.HasHostKeyCredential(v.vars["CREDENTIALS_DIRECTORY"])
+	}
+	// Only a check: serve loads the key again. The errors never contain it.
+	const hostKey = "PROXIE_AUDIT_HOST_KEY"
+	switch {
+	case c.Audit.HostKeyFile != "":
+		if _, err := audit.LoadHostKey(c.Audit.HostKeyFile, ""); err != nil {
+			v.fail(label("Audit.HostKeyFile"), "%v", err)
+		}
+	case c.Audit.HostKey != "":
+		if _, err := audit.LoadHostKey("", c.Audit.HostKey); err != nil {
+			v.fail(hostKey, "%v", err)
+		}
+	case c.Audit.HostKeyCredential:
+		if _, err := audit.LoadHostKeyCredential(v.vars["CREDENTIALS_DIRECTORY"]); err != nil {
+			v.fail("systemd credential audit-host-key", "%v", err)
+		}
+	default:
+		v.fail(hostKey, "required when audit is enabled (or set --audit-host-key-file, or the systemd credential audit-host-key)")
+	}
+	if c.Audit.BackendAPIToken == "" {
 		return
 	}
-	if c.AuditIngestKey == c.AdminAPIToken && c.AdminAPIToken != "" {
-		v.fail(ingest, "must not be the admin token")
+	if c.Audit.BackendAPIToken == c.AdminAPIToken && c.AdminAPIToken != "" {
+		v.fail(token, "must not be the admin token")
 	}
 	for _, tenant := range slices.Sorted(maps.Keys(c.Tenants)) {
 		for _, key := range c.Tenants[tenant].Keys {
-			if key == c.AuditIngestKey {
-				v.fail(ingest, "must not be a key of tenant %q", tenant)
+			if key == c.Audit.BackendAPIToken {
+				v.fail(token, "must not be a key of tenant %q", tenant)
 				return
 			}
 		}
