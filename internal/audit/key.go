@@ -14,9 +14,12 @@ import (
 )
 
 const (
-	envHostKey     = "PROXIE_AUDIT_HOST_KEY"
-	credHostKey    = "audit-host-key"
-	keyFileModeMax = 0o077
+	credHostKey = "audit-host-key"
+	// keyFileForbidden are the permissions a key file must not have.
+	keyFileForbidden = 0o077
+	// credForbidden allows group read: systemd grants a service user access
+	// to a credential through an ACL, which shows up as mode 0440.
+	credForbidden = 0o037
 )
 
 // LoadHostKey reads the Ed25519 private key from a file or the environment.
@@ -28,23 +31,23 @@ func LoadHostKey(file, envValue string) (ed25519.PrivateKey, error) {
 	envValue = strings.TrimSpace(envValue)
 	switch {
 	case file != "":
-		return loadHostKeyFile(file)
+		return loadHostKeyFile(file, keyFileForbidden)
 	case envValue != "":
 		return parseHostKey([]byte(envValue))
 	default:
 		if dir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); dir != "" {
-			return loadHostKeyFile(filepath.Join(dir, credHostKey))
+			return loadHostKeyFile(filepath.Join(dir, credHostKey), credForbidden)
 		}
 		return nil, fmt.Errorf("audit: host key is required")
 	}
 }
 
-func loadHostKeyFile(path string) (ed25519.PrivateKey, error) {
+func loadHostKeyFile(path string, forbidden os.FileMode) (ed25519.PrivateKey, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("audit: host key file is unreadable")
 	}
-	if info.Mode().Perm()&keyFileModeMax != 0 {
+	if info.Mode().Perm()&forbidden != 0 {
 		return nil, fmt.Errorf("audit: host key file permissions must be 0600")
 	}
 	raw, err := os.ReadFile(path)
@@ -98,18 +101,13 @@ func keyFromBytes(b []byte) (ed25519.PrivateKey, error) {
 	}
 }
 
-// HostKeyConfigured reports whether a key source is present without loading it.
-func HostKeyConfigured(file, envValue string) bool {
-	if strings.TrimSpace(file) != "" || strings.TrimSpace(envValue) != "" {
-		return true
-	}
-	dir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY"))
+// HasHostKeyCredential reports whether dir, the CREDENTIALS_DIRECTORY of a
+// systemd service, holds a host key.
+func HasHostKeyCredential(dir string) bool {
+	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return false
 	}
 	_, err := os.Stat(filepath.Join(dir, credHostKey))
 	return err == nil
 }
-
-// EnvHostKeyName is the environment variable that holds the host key.
-func EnvHostKeyName() string { return envHostKey }

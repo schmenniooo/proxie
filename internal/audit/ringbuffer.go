@@ -1,6 +1,10 @@
 package audit
 
-import "sync"
+import (
+	"cmp"
+	"slices"
+	"sync"
+)
 
 // Gap is a contiguous range of producer sequence numbers that were dropped
 // because the ring buffer was full.
@@ -26,14 +30,70 @@ type ringBuffer struct {
 	head    int
 	count   int
 	dropped uint64
-	gaps    []Gap
+	// gaps are unreported. sending are part of the batch in flight; they
+	// are kept apart so that drops during the send are not lost with them.
+	gaps    gapSet
+	sending gapSet
+}
+
+// chain is one producer sequence.
+type chain struct{ tenant, agent string }
+
+// gapSet holds the gaps of each chain in sequence order. Touching ranges
+// are merged, so two gaps of a chain always have an event between them that
+// is still queued or in flight. That bounds the set by the buffer capacity
+// plus the number of chains, however long an outage lasts.
+type gapSet map[chain][]Gap
+
+func (s gapSet) add(g Gap) {
+	key := chain{g.TenantID, g.AgentID}
+	list := s[key]
+	i, _ := slices.BinarySearchFunc(list, g.FromSeq, func(have Gap, from uint64) int {
+		return cmp.Compare(have.FromSeq, from)
+	})
+	if i < len(list) && g.ToSeq+1 == list[i].FromSeq {
+		g.ToSeq = list[i].ToSeq
+		g.Dropped += list[i].Dropped
+		list = slices.Delete(list, i, i+1)
+	}
+	if i > 0 && list[i-1].ToSeq+1 == g.FromSeq {
+		list[i-1].ToSeq = g.ToSeq
+		list[i-1].Dropped += g.Dropped
+	} else {
+		list = slices.Insert(list, i, g)
+	}
+	s[key] = list
+}
+
+func (s gapSet) addAll(other gapSet) {
+	for _, list := range other {
+		for _, g := range list {
+			s.add(g)
+		}
+	}
+}
+
+// list returns the gaps ordered by tenant, agent and sequence.
+func (s gapSet) list() []Gap {
+	var out []Gap
+	for _, gaps := range s {
+		out = append(out, gaps...)
+	}
+	slices.SortFunc(out, func(a, b Gap) int {
+		return cmp.Or(
+			cmp.Compare(a.TenantID, b.TenantID),
+			cmp.Compare(a.AgentID, b.AgentID),
+			cmp.Compare(a.FromSeq, b.FromSeq),
+		)
+	})
+	return out
 }
 
 func newRingBuffer(capacity int) *ringBuffer {
 	if capacity < 1 {
 		capacity = 1
 	}
-	return &ringBuffer{items: make([]ProducerEvent, capacity)}
+	return &ringBuffer{items: make([]ProducerEvent, capacity), gaps: gapSet{}, sending: gapSet{}}
 }
 
 func (r *ringBuffer) cap() int { return len(r.items) }
@@ -50,12 +110,14 @@ func (r *ringBuffer) droppedCount() uint64 {
 	return r.dropped
 }
 
+// snapshotGaps returns every gap the backend has not accepted yet.
 func (r *ringBuffer) snapshotGaps() []Gap {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]Gap, len(r.gaps))
-	copy(out, r.gaps)
-	return out
+	all := gapSet{}
+	all.addAll(r.gaps)
+	all.addAll(r.sending)
+	return all.list()
 }
 
 // dropIncoming records ev as dropped without storing it. Used while a
@@ -86,16 +148,7 @@ func (r *ringBuffer) push(ev ProducerEvent) (dropped bool) {
 }
 
 func (r *ringBuffer) recordGapLocked(ev ProducerEvent) {
-	n := len(r.gaps)
-	if n > 0 {
-		g := &r.gaps[n-1]
-		if g.TenantID == ev.TenantID && g.AgentID == ev.AgentID && g.ToSeq+1 == ev.ProducerSeq {
-			g.ToSeq = ev.ProducerSeq
-			g.Dropped++
-			return
-		}
-	}
-	r.gaps = append(r.gaps, Gap{
+	r.gaps.add(Gap{
 		TenantID: ev.TenantID,
 		AgentID:  ev.AgentID,
 		FromSeq:  ev.ProducerSeq,
@@ -117,23 +170,61 @@ func (r *ringBuffer) peek(n int) []ProducerEvent {
 	return out
 }
 
+// dropFront removes the n oldest events after the backend accepted them.
 func (r *ringBuffer) dropFront(n int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if n > r.count {
-		n = r.count
-	}
-	for i := 0; i < n; i++ {
+	r.removeFrontLocked(n, nil)
+}
+
+// rejectFront removes the n oldest events and records them as gaps.
+func (r *ringBuffer) rejectFront(n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.removeFrontLocked(n, func(ev ProducerEvent) {
+		r.recordGapLocked(ev)
+		r.dropped++
+	})
+}
+
+func (r *ringBuffer) removeFrontLocked(n int, each func(ProducerEvent)) {
+	for range min(n, r.count) {
+		if each != nil {
+			each(r.items[r.head])
+		}
 		r.items[r.head] = ProducerEvent{}
 		r.head = (r.head + 1) % len(r.items)
 		r.count--
 	}
 }
 
+// takeGaps returns the gaps to report with the next batch. ackGaps or
+// restoreGaps must follow once the outcome of the send is known.
 func (r *ringBuffer) takeGaps() []Gap {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := r.gaps
-	r.gaps = nil
-	return out
+	r.sending, r.gaps = r.gaps, gapSet{}
+	return r.sending.list()
+}
+
+// ackGaps forgets the taken gaps: the backend has them.
+func (r *ringBuffer) ackGaps() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sending = gapSet{}
+}
+
+// restoreGaps puts the taken gaps back after a failed send.
+func (r *ringBuffer) restoreGaps() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gaps.addAll(r.sending)
+	r.sending = gapSet{}
+}
+
+// pending reports whether events or gaps still have to be sent.
+func (r *ringBuffer) pending() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.count > 0 || len(r.gaps) > 0
 }

@@ -1,6 +1,9 @@
 package audit_test
 
 import (
+	"context"
+	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -83,6 +86,111 @@ func TestCloseFlushesPendingEvents(t *testing.T) {
 	require.NotEmpty(t, batches)
 	assert.Equal(t, uint64(1), batches[len(batches)-1].Events[0].ProducerSeq)
 	assert.Equal(t, uint64(1), em.Status().Sent)
+}
+
+// waitForStart waits for the first heartbeat, which follows registration.
+func waitForStart(t *testing.T, backend *fakeBackend) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, beats := backend.snapshot()
+		return len(beats) > 0
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func delivered(backend *fakeBackend, seq uint64) bool {
+	batches, _ := backend.snapshot()
+	return slices.ContainsFunc(batches, func(b audit.Batch) bool {
+		return slices.ContainsFunc(b.Events, func(ev audit.ProducerEvent) bool { return ev.ProducerSeq == seq })
+	})
+}
+
+func reportedGap(backend *fakeBackend, gap audit.Gap) bool {
+	batches, _ := backend.snapshot()
+	return slices.ContainsFunc(batches, func(b audit.Batch) bool { return slices.Contains(b.Gaps, gap) })
+}
+
+func TestDropsDuringASendAreReportedInALaterBatch(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 2, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	waitForStart(t, backend)
+
+	backend.block()
+	em.Emit(sampleEvent())
+	require.Eventually(t, func() bool { return backend.batchRequestCount() == 1 }, 2*time.Second, time.Millisecond)
+	for range 4 { // one fits, three are dropped while the batch is in flight
+		em.Emit(sampleEvent())
+	}
+	backend.release()
+
+	require.Eventually(t, func() bool {
+		return reportedGap(backend, audit.Gap{TenantID: "acme", AgentID: "app", FromSeq: 3, ToSeq: 5, Dropped: 3})
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.Empty(t, em.Detail().Gaps)
+}
+
+func TestRejectedBatchBecomesAGapAndDoesNotBlockLaterEvents(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusConflict, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			backend := newFakeBackend(t)
+			backend.rejectBatches(status)
+			em := startEmitter(t, backend, 16, 8)
+			t.Cleanup(func() { _ = em.Close(t.Context()) })
+			waitForStart(t, backend)
+
+			em.Emit(sampleEvent())
+			require.Eventually(t, func() bool { return em.Status().Dropped == 1 }, 2*time.Second, 5*time.Millisecond)
+			em.Emit(sampleEvent())
+
+			require.Eventually(t, func() bool {
+				return delivered(backend, 2) &&
+					reportedGap(backend, audit.Gap{TenantID: "acme", AgentID: "app", FromSeq: 1, ToSeq: 1, Dropped: 1})
+			}, 2*time.Second, 10*time.Millisecond)
+			assert.False(t, delivered(backend, 1))
+			assert.Equal(t, uint64(1), em.Detail().Tenants["acme"].Dropped)
+			assert.Zero(t, em.Detail().Tenants["acme"].QueueLen)
+		})
+	}
+}
+
+func TestRecoverableRejectionsAreRetried(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.rejectBatches(http.StatusUnauthorized, http.StatusNotFound, http.StatusTooManyRequests)
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+
+	em.Emit(sampleEvent())
+
+	require.Eventually(t, func() bool { return delivered(backend, 1) }, 3*time.Second, 10*time.Millisecond)
+	assert.Zero(t, em.Status().Dropped)
+}
+
+func TestRegistrationIsRetriedAndEventsSurviveUntilThen(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.unregistered = true
+	backend.registerFailures = 3
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+
+	em.Emit(sampleEvent())
+
+	require.Eventually(t, func() bool { return delivered(backend, 1) }, 5*time.Second, 10*time.Millisecond)
+	assert.Zero(t, em.Status().Dropped)
+	assert.Equal(t, audit.StatusUp, em.Status().State)
+}
+
+func TestCloseBacksOffWhileTheBackendIsDown(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.setFail(true)
+	em := startEmitter(t, backend, 16, 8)
+	em.Emit(sampleEvent())
+
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, em.Close(ctx), context.DeadlineExceeded)
+
+	assert.Less(t, backend.batchRequestCount(), 10)
+	assert.Equal(t, 1, em.Status().QueueLength)
 }
 
 func TestStatusDisabledWhenEmitterNil(t *testing.T) {

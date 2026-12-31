@@ -56,3 +56,25 @@ func TestLoadHostKeyPrefersFileOverEnv(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ed25519.NewKeyFromSeed(seed), fromFile)
 }
+
+func TestLoadHostKeyFromSystemdCredential(t *testing.T) {
+	// systemd grants a service user access through an ACL, which shows up
+	// as group read permission.
+	for mode, ok := range map[os.FileMode]bool{0o400: true, 0o440: true, 0o460: false, 0o444: false} {
+		t.Run(mode.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "audit-host-key")
+			require.NoError(t, os.WriteFile(path, []byte(testSeedHex), 0o600))
+			require.NoError(t, os.Chmod(path, mode))
+			t.Setenv("CREDENTIALS_DIRECTORY", dir)
+
+			key, err := audit.LoadHostKey("", "")
+			if !ok {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, key, ed25519.PrivateKeySize)
+		})
+	}
+}

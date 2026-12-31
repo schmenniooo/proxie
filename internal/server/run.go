@@ -60,7 +60,11 @@ func Run(ctx context.Context, ln net.Listener, handler http.Handler, logger *slo
 // serving, then shuts all of them down within shutdownTimeout. It returns
 // nil after a clean shutdown. One listener dying stops the others, so the
 // proxy and admin ports leave together.
-func RunAll(ctx context.Context, endpoints []Endpoint, logger *slog.Logger, shutdownTimeout time.Duration) error {
+//
+// drains run after the servers stopped, for work that requests leave behind.
+// They share shutdownTimeout with the requests: a fifth of it is reserved for
+// them, plus whatever the requests did not use.
+func RunAll(ctx context.Context, endpoints []Endpoint, logger *slog.Logger, shutdownTimeout time.Duration, drains ...func(context.Context)) error {
 	servers := make([]*http.Server, len(endpoints))
 	serveErr := make(chan error, len(endpoints))
 	for i, ep := range endpoints {
@@ -87,15 +91,24 @@ func RunAll(ctx context.Context, endpoints []Endpoint, logger *slog.Logger, shut
 	logger.Info("shutting down", slog.String("timeout", shutdownTimeout.String()))
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
+	requestTimeout := shutdownTimeout
+	if len(drains) > 0 {
+		requestTimeout -= shutdownTimeout / 5
+	}
+	requestCtx, cancelRequests := context.WithTimeout(shutdownCtx, requestTimeout)
+	defer cancelRequests()
 
 	var shutdownErr error
 	for _, srv := range servers {
-		if err := srv.Shutdown(shutdownCtx); err != nil {
+		if err := srv.Shutdown(requestCtx); err != nil {
 			shutdownErr = errors.Join(shutdownErr, fmt.Errorf("shutdown: %w", err), srv.Close())
 		}
 	}
 	for pending > 0 {
 		collect(<-serveErr)
+	}
+	for _, drain := range drains {
+		drain(shutdownCtx)
 	}
 	if shutdownErr != nil {
 		return errors.Join(append([]error{shutdownErr}, failed...)...)

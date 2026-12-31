@@ -131,6 +131,34 @@ func TestRunAllFinishesInFlightRequestsOnBothListeners(t *testing.T) {
 	require.NoError(t, <-runErr)
 }
 
+func TestRunAllDrainsWithinTheShutdownTimeout(t *testing.T) {
+	const timeout = time.Second
+	ln := listen(t)
+	arrived, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	ctx, cancel := context.WithCancel(t.Context())
+	var left time.Duration
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- server.RunAll(ctx, []server.Endpoint{
+			{Listener: ln, Handler: slowHandler(arrived, release)},
+		}, slog.New(slog.DiscardHandler), timeout, func(ctx context.Context) {
+			deadline, _ := ctx.Deadline()
+			left = time.Until(deadline)
+			<-ctx.Done()
+		})
+	}()
+	go func() { _, _ = get(t.Context(), "http://"+ln.Addr().String()) }()
+	<-arrived
+
+	start := time.Now()
+	cancel()
+	require.ErrorIs(t, <-runErr, context.DeadlineExceeded) // the stuck request
+
+	assert.Positive(t, left)
+	assert.Less(t, time.Since(start), timeout+timeout/2)
+}
+
 func TestRunAllStopsTheOtherWhenOneListenerFails(t *testing.T) {
 	healthy, dead := listen(t), listen(t)
 	require.NoError(t, dead.Close())

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/alecthomas/kong"
+	"github.com/schmenniooo/proxie/internal/audit"
 )
 
 // DefaultKeyHeaders is the header allow-list used for the cache key when
@@ -87,11 +88,15 @@ type Config struct {
 
 	// AuditHostKeyFile is the path of the Ed25519 host private key.
 	// The file must be mode 0600. The key itself is never logged.
-	AuditHostKeyFile string `name:"audit-host-key-file" env:"PROXIE_AUDIT_HOST_KEY_FILE" placeholder:"PATH" help:"File holding the Ed25519 audit host private key (mode 0600). Required when audit is enabled unless PROXIE_AUDIT_HOST_KEY is set."`
+	AuditHostKeyFile string `name:"audit-host-key-file" env:"PROXIE_AUDIT_HOST_KEY_FILE" placeholder:"PATH" help:"File holding the Ed25519 audit host private key (mode 0600). Required when audit is enabled unless PROXIE_AUDIT_HOST_KEY or the systemd credential audit-host-key is set."`
 
 	// AuditHostKey is the Ed25519 host private key (hex seed, hex key,
 	// base64 or PEM). Env only, so it never appears on the command line.
 	AuditHostKey string `kong:"-"`
+
+	// AuditHostKeyCredential is set when the host key comes from the systemd
+	// credential audit-host-key instead of the two settings above.
+	AuditHostKeyCredential bool `kong:"-"`
 
 	// AuditRegisterToken is an optional one-time token for host key
 	// registration. Env only.
@@ -205,7 +210,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("audit_backend_url", redactURL(c.AuditBackendURL.URL)),
 		slog.Bool("audit_ingest_key_set", c.AuditIngestKey != ""),
 		slog.String("audit_host_key_file", c.AuditHostKeyFile),
-		slog.Bool("audit_host_key_set", c.AuditHostKey != "" || c.AuditHostKeyFile != ""),
+		slog.Bool("audit_host_key_set", c.AuditHostKey != "" || c.AuditHostKeyFile != "" || c.AuditHostKeyCredential),
 		slog.Bool("audit_register_token_set", c.AuditRegisterToken != ""),
 		slog.Int("audit_buffer_size", c.AuditBufferSize),
 		slog.Int("audit_batch_size", c.AuditBatchSize),
@@ -422,7 +427,10 @@ func (v *validator) audit(c *Config) {
 		v.fail(ingest, "required when audit is enabled")
 	}
 	if c.AuditHostKey == "" && c.AuditHostKeyFile == "" {
-		v.fail("PROXIE_AUDIT_HOST_KEY", "required when audit is enabled (or set --audit-host-key-file)")
+		c.AuditHostKeyCredential = audit.HasHostKeyCredential(v.vars["CREDENTIALS_DIRECTORY"])
+	}
+	if c.AuditHostKey == "" && c.AuditHostKeyFile == "" && !c.AuditHostKeyCredential {
+		v.fail("PROXIE_AUDIT_HOST_KEY", "required when audit is enabled (or set --audit-host-key-file, or the systemd credential audit-host-key)")
 	}
 	if c.AuditIngestKey == "" {
 		return

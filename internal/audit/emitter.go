@@ -90,6 +90,10 @@ type BatchEmitter struct {
 	stop chan struct{}
 	done chan struct{}
 
+	// registered is set once the backend is known to have the host key.
+	// Only the loop goroutine uses it.
+	registered bool
+
 	closeMu  sync.Mutex
 	closeCtx context.Context
 }
@@ -308,7 +312,25 @@ func (e *BatchEmitter) loop() {
 	e.register(context.Background())
 	e.sendHeartbeat(context.Background())
 
+	registerBackoff := defaultBackoffMin
+	registerRetry := time.NewTimer(registerBackoff)
+	defer registerRetry.Stop()
+
+	// After a failed send the loop skips sends until resume instead of
+	// sleeping, so heartbeats and registration stay on schedule.
 	backoff := defaultBackoffMin
+	var resume time.Time
+	send := func() {
+		if time.Now().Before(resume) {
+			return
+		}
+		if err := e.flushOnce(context.Background()); err != nil {
+			resume = time.Now().Add(backoff)
+			backoff = nextBackoff(backoff)
+			return
+		}
+		backoff = defaultBackoffMin
+	}
 	for {
 		select {
 		case <-e.stop:
@@ -318,67 +340,73 @@ func (e *BatchEmitter) loop() {
 			return
 		case <-e.wake:
 			if e.buf.len() >= e.opts.BatchSize {
-				if err := e.flushOnce(context.Background()); err != nil {
-					e.sleepBackoff(&backoff)
-				} else {
-					backoff = defaultBackoffMin
-				}
+				send()
 			}
 		case <-flush.C:
-			if err := e.flushOnce(context.Background()); err != nil {
-				e.sleepBackoff(&backoff)
-			} else {
-				backoff = defaultBackoffMin
+			send()
+		case <-registerRetry.C:
+			if e.registered {
+				continue
 			}
+			e.register(context.Background())
+			if e.registered {
+				backoff, resume = defaultBackoffMin, time.Time{}
+				continue
+			}
+			registerBackoff = nextBackoff(registerBackoff)
+			registerRetry.Reset(registerBackoff)
 		case <-beat.C:
 			e.sendHeartbeat(context.Background())
 		}
 	}
 }
 
-func (e *BatchEmitter) sleepBackoff(backoff *time.Duration) {
-	timer := time.NewTimer(*backoff)
-	defer timer.Stop()
-	select {
-	case <-e.stop:
-	case <-timer.C:
-	}
-	next := *backoff * 2
-	if next > defaultBackoffMax {
-		next = defaultBackoffMax
-	}
-	*backoff = next
-}
+func nextBackoff(d time.Duration) time.Duration { return min(d*2, defaultBackoffMax) }
 
+// register publishes the host key. The loop repeats it until the backend
+// accepts the key, or accepts a batch or heartbeat signed with it.
 func (e *BatchEmitter) register(ctx context.Context) {
 	if err := e.client.Register(ctx, e.signer, e.opts.RegisterToken); err != nil {
 		e.errors.Add(1)
 		e.degraded.Store(true)
 		e.log.Warn("audit key registration failed")
+		return
 	}
+	e.registered = true
 }
 
+// flushAll sends what is left until nothing is pending or ctx is done.
 func (e *BatchEmitter) flushAll(ctx context.Context) {
-	for e.buf.len() > 0 {
-		if ctx.Err() != nil {
-			return
+	backoff := defaultBackoffMin
+	for e.buf.pending() && ctx.Err() == nil {
+		err := e.flushOnce(ctx)
+		if err == nil {
+			backoff = defaultBackoffMin
+			continue
 		}
-		if err := e.flushOnce(ctx); err != nil {
-			e.sleepBackoff(ptrDuration(defaultBackoffMin))
+		if _, rejected := rejectedStatus(err); rejected && e.buf.len() == 0 {
+			return // only gaps are left and the backend does not take them
 		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(backoff):
+		}
+		backoff = nextBackoff(backoff)
 	}
 }
-
-func ptrDuration(d time.Duration) *time.Duration { return &d }
 
 func (e *BatchEmitter) flushOnce(ctx context.Context) error {
 	e.mu.Lock()
 	e.flushing = true
 	events := e.buf.peek(e.opts.BatchSize)
-	gaps := e.buf.snapshotGaps()
+	gaps := e.buf.takeGaps()
 	e.mu.Unlock()
+	acked := false
 	defer func() {
 		e.mu.Lock()
+		if !acked {
+			e.buf.restoreGaps()
+		}
 		e.flushing = false
 		e.mu.Unlock()
 	}()
@@ -393,13 +421,23 @@ func (e *BatchEmitter) flushOnce(ctx context.Context) error {
 	if err := e.client.SendBatch(ctx, batch); err != nil {
 		e.errors.Add(1)
 		e.degraded.Store(true)
+		// Before registration the backend may reject any batch, so only a
+		// known key makes a rejection final.
+		if status, rejected := rejectedStatus(err); rejected && e.registered && len(events) > 0 {
+			e.discard(events)
+			e.log.Warn("audit batch rejected, events recorded as gap",
+				slog.Int("status", status), slog.Int("events", len(events)))
+			return nil
+		}
 		e.log.Warn("audit batch send failed")
 		return err
 	}
 	e.mu.Lock()
 	e.buf.dropFront(len(events))
-	_ = e.buf.takeGaps()
+	e.buf.ackGaps()
+	acked = true
 	e.mu.Unlock()
+	e.registered = true
 	e.sent.Add(uint64(len(events)))
 	e.degraded.Store(false)
 	e.mu.Lock()
@@ -412,6 +450,21 @@ func (e *BatchEmitter) flushOnce(ctx context.Context) error {
 	}
 	e.mu.Unlock()
 	return nil
+}
+
+// discard gives up on events the backend rejected for good. They count as
+// dropped and are reported as gaps, so later events are not held up.
+func (e *BatchEmitter) discard(events []ProducerEvent) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.buf.rejectFront(len(events))
+	for _, ev := range events {
+		tc := e.tenantLocked(ev.TenantID)
+		if tc.queued > 0 {
+			tc.queued--
+		}
+		tc.dropped++
+	}
 }
 
 func (e *BatchEmitter) signBatch(events []ProducerEvent, gaps []Gap) (Batch, error) {
@@ -447,6 +500,7 @@ func (e *BatchEmitter) sendHeartbeat(ctx context.Context) {
 		e.log.Warn("audit heartbeat failed")
 		return
 	}
+	e.registered = true
 	e.lastHB.Store(e.now().UnixNano())
 	if e.buf.len() == 0 {
 		e.degraded.Store(false)

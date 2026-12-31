@@ -63,8 +63,15 @@ type fakeBackend struct {
 	beats   []audit.Heartbeat
 	blockCh chan struct{}
 	fail    bool
-	server  *httptest.Server
-	URL     *url.URL
+	// batchStatus holds the statuses of the next batch requests, in order.
+	batchStatus []int
+	// registerFailures rejects that many registrations. Until one is
+	// accepted, batches and heartbeats are rejected as from an unknown key.
+	registerFailures int
+	unregistered     bool
+	batchRequests    int
+	server           *httptest.Server
+	URL              *url.URL
 }
 
 func newFakeBackend(t *testing.T) *fakeBackend {
@@ -80,6 +87,9 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 
 func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
+	if r.URL.Path == "/v1/batches" {
+		f.batchRequests++
+	}
 	block := f.blockCh
 	fail := f.fail
 	f.mu.Unlock()
@@ -97,6 +107,24 @@ func (f *fakeBackend) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if r.URL.Path == "/v1/keys" && f.registerFailures > 0 {
+		f.registerFailures--
+		http.Error(w, "try later", http.StatusServiceUnavailable)
+		return
+	}
+	if r.URL.Path == "/v1/keys" {
+		f.unregistered = false
+	}
+	if f.unregistered {
+		http.Error(w, "unknown key", http.StatusBadRequest)
+		return
+	}
+	if r.URL.Path == "/v1/batches" && len(f.batchStatus) > 0 {
+		status := f.batchStatus[0]
+		f.batchStatus = f.batchStatus[1:]
+		http.Error(w, "rejected", status)
+		return
+	}
 	switch r.URL.Path {
 	case "/v1/batches":
 		var b audit.Batch
@@ -114,6 +142,25 @@ func (f *fakeBackend) block() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.blockCh = make(chan struct{})
+}
+
+func (f *fakeBackend) release() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	close(f.blockCh)
+	f.blockCh = nil
+}
+
+func (f *fakeBackend) rejectBatches(statuses ...int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.batchStatus = statuses
+}
+
+func (f *fakeBackend) batchRequestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.batchRequests
 }
 
 func (f *fakeBackend) setFail(v bool) {

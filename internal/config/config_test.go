@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -272,6 +273,31 @@ func TestLoadAuditEnabledAcceptsIdentitySettings(t *testing.T) {
 	assert.Equal(t, "ingest-key", cfg.AuditIngestKey)
 	assert.Equal(t, "postgres://proxie:storesecret@db:5432/proxie", cfg.TenantStoreURL.String())
 	assert.Empty(t, cfg.Tenants)
+}
+
+func TestLoadAuditAcceptsHostKeyFromSystemdCredential(t *testing.T) {
+	env := func(dir string) map[string]string {
+		return map[string]string{
+			"PROXIE_AUDIT_ENABLED":     "true",
+			"PROXIE_AUDIT_BACKEND_URL": "https://audit.example.com",
+			"PROXIE_AUDIT_INGEST_KEY":  "ingest-key",
+			"PROXIE_TENANT_STORE_URL":  "postgres://proxie:storesecret@db:5432/proxie",
+			"CREDENTIALS_DIRECTORY":    dir,
+		}
+	}
+	dir := t.TempDir()
+
+	_, err := load(t, env(dir), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "PROXIE_AUDIT_HOST_KEY: required when audit is enabled")
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "audit-host-key"), []byte("seed-secret"), 0o600))
+	cfg, err := load(t, env(dir), nil)
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	require.NoError(t, cfg.WriteMaskedJSON(&buf))
+	assert.Contains(t, buf.String(), `"audit_host_key_set": true`)
+	assert.NotContains(t, buf.String(), "seed-secret")
 }
 
 func TestLoadAuditEnabledSkipsEnvTenants(t *testing.T) {

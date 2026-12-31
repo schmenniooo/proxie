@@ -137,14 +137,13 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
 	metrics := server.NewMetrics()
+	var drains []func(context.Context)
 	if emitter != nil {
-		defer func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-			defer cancel()
-			if err := emitter.Close(closeCtx); err != nil {
+		drains = append(drains, func(ctx context.Context) {
+			if err := emitter.Close(ctx); err != nil {
 				logger.Warn("audit flush incomplete")
 			}
-		}()
+		})
 	}
 	if err := server.RunAll(ctx, []server.Endpoint{
 		{Listener: proxyLn, Handler: server.New(logger, directory, trips, cfg.MaxRequestBytes, metrics)},
@@ -156,7 +155,7 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 			Metrics:      metrics,
 			Directory:    directory,
 		})},
-	}, logger, cfg.ShutdownTimeout); err != nil {
+	}, logger, cfg.ShutdownTimeout, drains...); err != nil {
 		logger.Error("server stopped with error", slog.Any("error", err))
 		return exitCode(1)
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,30 @@ const (
 	pathHeartbeat = "/v1/heartbeats"
 	ingestHeader  = "X-Audit-Ingest-Key"
 )
+
+// StatusError is a non-2xx answer of the audit backend.
+type StatusError struct{ Code int }
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("audit: backend returned %d", e.Code)
+}
+
+// rejectedStatus returns the status when the backend refused the content of
+// a request, so sending the same bytes again cannot succeed. Other statuses
+// can recover without a change to the batch: 5xx and 429 pass, and 401, 403
+// and 404 point at a key or URL an operator can correct.
+func rejectedStatus(err error) (int, bool) {
+	var status *StatusError
+	if !errors.As(err, &status) {
+		return 0, false
+	}
+	switch status.Code {
+	case http.StatusBadRequest, http.StatusConflict,
+		http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return status.Code, true
+	}
+	return 0, false
+}
 
 // Client posts signed batches, heartbeats and key registration to the
 // audit backend. The ingest key is sent as a header and never logged.
@@ -95,7 +120,7 @@ func (c *Client) post(ctx context.Context, path string, payload any) error {
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("audit: backend returned %d", resp.StatusCode)
+		return &StatusError{Code: resp.StatusCode}
 	}
 	return nil
 }
