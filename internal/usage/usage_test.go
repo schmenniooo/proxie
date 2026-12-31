@@ -1,7 +1,6 @@
 package usage_test
 
 import (
-	"context"
 	"errors"
 	"io"
 	"strings"
@@ -136,7 +135,7 @@ func TestSSEWithoutUsageCountsBytesOnly(t *testing.T) {
 
 func TestCleanEndIsComplete(t *testing.T) {
 	payload := `{"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`
-	body := usage.WrapContext(t.Context(), nopCloser{strings.NewReader(payload)}, "application/json")
+	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json")
 
 	_ = readAll(t, body)
 
@@ -144,14 +143,12 @@ func TestCleanEndIsComplete(t *testing.T) {
 }
 
 func TestClientAbortMarksIncomplete(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
 	payload := `{"content":"secret-response","usage":{"input_tokens":3,"output_tokens":1}}`
-	body := usage.WrapContext(ctx, nopCloser{strings.NewReader(payload[:20])}, "application/json")
+	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json")
 
-	buf := make([]byte, 8)
-	_, err := body.Read(buf)
+	_, err := body.Read(make([]byte, 8))
 	require.NoError(t, err)
-	cancel()
+	assert.True(t, body.Usage().Incomplete)
 	require.NoError(t, body.Close())
 
 	u := body.Usage()
@@ -261,6 +258,93 @@ func TestUsageDoesNotKeepResponseContent(t *testing.T) {
 		OutputTokens: 1,
 		TotalTokens:  2,
 		Bytes:        int64(len(payload)),
+		Reported:     true,
 	}, u)
+	assert.Zero(t, body.Buffered())
+}
+
+// observe reads body to its end and returns the recorded usage.
+func observe(t *testing.T, contentType, payload string) usage.Usage {
+	t.Helper()
+	body := usage.Wrap(nopCloser{&oneByteReader{r: strings.NewReader(payload)}}, contentType)
+	assert.Equal(t, payload, readAll(t, body))
+	return body.Usage()
+}
+
+func TestAnthropicCacheTokensCountAsInput(t *testing.T) {
+	counts := `{"input_tokens":10,"cache_creation_input_tokens":2000,"cache_read_input_tokens":5000,"output_tokens":7}`
+	for name, u := range map[string]usage.Usage{
+		"json": observe(t, "application/json", `{"content":[],"usage":`+counts+`}`),
+		// message_delta repeats some counts. They replace the earlier ones.
+		"sse": observe(t, "text/event-stream", `data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":2000,"cache_read_input_tokens":5000,"output_tokens":1}}}`+
+			"\n\n"+`data: {"type":"message_delta","usage":{"cache_read_input_tokens":5000,"output_tokens":7}}`+"\n\n"),
+	} {
+		assert.Equal(t, int64(7010), u.InputTokens, name)
+		assert.Equal(t, int64(7), u.OutputTokens, name)
+		assert.Equal(t, int64(7017), u.TotalTokens, name)
+	}
+}
+
+func TestOpenAICachedTokensAreNotCountedTwice(t *testing.T) {
+	u := observe(t, "application/json", `{"usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105,"prompt_tokens_details":{"cached_tokens":80}}}`)
+
+	assert.Equal(t, int64(100), u.InputTokens)
+	assert.Equal(t, int64(105), u.TotalTokens)
+}
+
+func TestNestedUsageInContentIsIgnored(t *testing.T) {
+	fake := `{"usage":{"input_tokens":999,"output_tokens":999}}`
+	for _, payload := range []string{
+		`{"content":[{"type":"tool_use","input":` + fake + `}]}`,
+		`{"message":` + fake + `}`,
+		`[` + fake + `]`,
+		`{"content":"{\"usage\":{\"input_tokens\":999}}"}`,
+	} {
+		u := observe(t, "application/json", payload)
+		assert.Zero(t, u.TotalTokens, payload)
+		assert.False(t, u.Reported, payload)
+	}
+
+	u := observe(t, "application/json", `{"usage":{"input_tokens":1,"output_tokens":2},"tool":{"input":`+fake+`}}`)
+	assert.Equal(t, int64(3), u.TotalTokens)
+
+	u = observe(t, "text/event-stream", `data: {"response":{"output":[`+fake+`],"metadata":`+fake+`}}`+"\n\n")
+	assert.False(t, u.Reported)
+}
+
+func TestSSEReadsOpenAIResponsesUsage(t *testing.T) {
+	// The last event repeats the whole answer, so its line can be far longer
+	// than the parser may hold.
+	for _, text := range []string{"short", strings.Repeat("x", usage.MaxParseBytes*2)} {
+		u := observe(t, "text/event-stream", "event: response.completed\r\n"+
+			`data: {"type":"response.completed","response":{"output":[{"text":"`+text+`"}],"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":4},"output_tokens":6,"total_tokens":11}}}`+"\r\n\r\n")
+
+		assert.Equal(t, int64(5), u.InputTokens)
+		assert.Equal(t, int64(6), u.OutputTokens)
+		assert.Equal(t, int64(11), u.TotalTokens)
+		assert.True(t, u.Reported)
+	}
+}
+
+func TestSSEOnlyReadsDataLines(t *testing.T) {
+	u := observe(t, "text/event-stream", `: {"usage":{"input_tokens":9}}`+"\n"+`event: data: {"usage":{"input_tokens":9}}`+"\n"+`data: {"usage":`+"\n"+`{"input_tokens":9}}`+"\n\n")
+
+	assert.False(t, u.Reported)
+}
+
+func TestReportedSeparatesZeroFromMissing(t *testing.T) {
+	assert.True(t, observe(t, "application/json", `{"usage":{"input_tokens":0,"output_tokens":0}}`).Reported)
+	assert.False(t, observe(t, "application/json", `{"usage":{}}`).Reported)
+	assert.False(t, observe(t, "application/json", `{"usage":null}`).Reported)
+	assert.False(t, observe(t, "application/json", `{"id":"1"}`).Reported)
+	assert.False(t, usage.NoBody().Reported)
+}
+
+func TestOversizedUsageObjectIsSkipped(t *testing.T) {
+	payload := `{"usage":{"input_tokens":9,"extra":"` + strings.Repeat("x", usage.MaxParseBytes) + `"}}`
+	body := usage.Wrap(nopCloser{strings.NewReader(payload)}, "application/json")
+
+	assert.Equal(t, payload, readAll(t, body))
+	assert.False(t, body.Usage().Reported)
 	assert.Zero(t, body.Buffered())
 }

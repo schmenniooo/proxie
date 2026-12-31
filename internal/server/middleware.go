@@ -12,6 +12,7 @@ import (
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
+	"github.com/schmenniooo/proxie/internal/usage"
 )
 
 // tenantKey is the Gin context key of the authenticated tenant.
@@ -19,6 +20,9 @@ const tenantKey = "proxie.tenant"
 
 // identityKey is the Gin context key of the mapped tenant_id and agent_id.
 const identityKey = "proxie.identity"
+
+// usageKey is the Gin context key of the response's token and byte counts.
+const usageKey = "proxie.usage"
 
 // accessLog logs one line per request. It logs the path only: query strings
 // can carry provider keys (for example ?key=), and headers and bodies carry
@@ -164,4 +168,17 @@ func IdentityFrom(c *gin.Context) (auth.Identity, bool) {
 	}
 	id, ok := v.(auth.Identity)
 	return id, ok
+}
+
+// UsageFrom returns the token and byte counts of the proxied response. The
+// proxy handler sets them when it ends, also when it cuts the connection with
+// a panic. A request that was answered without asking the cache or an
+// upstream has none.
+func UsageFrom(c *gin.Context) (usage.Usage, bool) {
+	v, ok := c.Get(usageKey)
+	if !ok {
+		return usage.Usage{}, false
+	}
+	u, ok := v.(usage.Usage)
+	return u, ok
 }

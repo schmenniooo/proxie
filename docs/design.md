@@ -294,6 +294,28 @@ never share an entry.
 - Upstream breaks mid-stream: nothing is cached, the error is passed on.
 - Entries above the size limit are not stored. The stream continues unaffected.
 
+## Token counts
+
+`internal/usage` wraps the response body in the proxy handler, outside the
+cache, so hits, misses and bypasses are counted the same way. Bytes pass
+through unchanged and unbuffered. Only numbers are kept: at most the usage
+object itself (64 KiB) is held while it is parsed.
+
+- JSON: the top-level `usage` object. A `usage` key inside the content, such
+  as a tool call argument, is ignored.
+- Streams: `usage` of a `data:` line, at the top level or inside `message`
+  (Anthropic `message_start`) or `response` (OpenAI Responses API). A later
+  figure replaces an earlier one.
+- Input tokens include Anthropic's `cache_creation_input_tokens` and
+  `cache_read_input_tokens`. OpenAI already counts cached tokens as input.
+- `Reported` is false when the response carried no counts, for example an
+  OpenAI chat stream without `stream_options.include_usage`, or Gemini,
+  which is not parsed yet. The counts are then 0 but unknown.
+- `Incomplete` is true when the body was not read to a clean end: the caller
+  left, the upstream broke, or no response arrived.
+
+The handler leaves the result on the Gin context (`server.UsageFrom`).
+
 ## Timeouts and limits
 
 | Setting | Default |
@@ -425,6 +447,7 @@ internal/logging/  slog setup, stdout plus optional rotated file
 internal/keygen/   canonicalization and cache key building
 internal/cache/    Cache interface and Redis implementation, hit/miss flow, coalescing
 internal/proxy/    reverse proxy to the tenant's upstream
+internal/usage/    token and byte counts of a response, without its content
 internal/auth/     proxie key check, admin token check, tenant lookup and
                    identity mapping (`tenant_id`, `agent_id`)
 internal/tenants/  read-only Postgres caller store and the env or store directory

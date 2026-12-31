@@ -12,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
+	"github.com/schmenniooo/proxie/internal/server"
+	"github.com/schmenniooo/proxie/internal/usage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -782,4 +785,80 @@ func TestPassThroughRejectsDotSegments(t *testing.T) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	assert.Empty(t, c.path)
+}
+
+// serveUsage sends one POST through engine and returns the response and the
+// usage the handler left on the Gin context. A cut-off response panics with
+// http.ErrAbortHandler, which net/http would swallow.
+func serveUsage(t *testing.T, engine *gin.Engine) (*httptest.ResponseRecorder, usage.Usage, bool) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	c := gin.CreateTestContextOnly(w, engine)
+	c.Request = newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/messages", `{"model":"m"}`)
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				assert.Equal(t, http.ErrAbortHandler, rec)
+			}
+		}()
+		engine.HandleContext(c)
+	}()
+	u, ok := server.UsageFrom(c)
+	return w, u, ok
+}
+
+func TestProxyRecordsUsageForMissAndHit(t *testing.T) {
+	for contentType, payload := range map[string]string{
+		"application/json":  `{"usage":{"input_tokens":3,"output_tokens":4}}`,
+		"text/event-stream": "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
+	} {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			_, _ = io.WriteString(w, payload)
+		})
+		engine := newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0)
+		for _, want := range []string{cache.Miss, cache.Hit} {
+			w, u, ok := serveUsage(t, engine)
+
+			assert.Equal(t, want, w.Header().Get(cache.Header))
+			assert.Equal(t, payload, w.Body.String())
+			assert.True(t, ok)
+			assert.Equal(t, usage.Usage{InputTokens: 3, OutputTokens: 4, TotalTokens: 7, Bytes: int64(len(payload)), Reported: true}, u)
+		}
+	}
+}
+
+func TestProxyRecordsUsageWithoutCache(t *testing.T) {
+	var c captured
+	srv := httptest.NewServer(c.handler(http.StatusOK, `{"usage":{"input_tokens":3,"output_tokens":4}}`))
+	t.Cleanup(srv.Close)
+
+	_, u, ok := serveUsage(t, newPassThroughServer(t, discard(), srv.URL, defaultTimeout, defaultMaxRequestBytes, nil))
+
+	assert.True(t, ok)
+	assert.Equal(t, int64(7), u.TotalTokens)
+	assert.False(t, u.Incomplete)
+}
+
+func TestProxyRecordsIncompleteUsageOfBrokenStream(t *testing.T) {
+	piece := "data: {\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n"
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, piece)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	})
+
+	_, u, ok := serveUsage(t, newStreamEngine(t, upstream, 2*time.Second, 2*time.Second, 2*time.Second, 0))
+
+	assert.True(t, ok)
+	assert.Equal(t, usage.Usage{InputTokens: 3, OutputTokens: 1, TotalTokens: 4, Bytes: int64(len(piece)), Incomplete: true, Reported: true}, u)
+}
+
+func TestProxyRecordsNoBodyOnUpstreamTimeout(t *testing.T) {
+	w, u, ok := serveUsage(t, newServerWithUpstream(t, discard(), sleepyUpstream(t, false), 50*time.Millisecond, defaultMaxRequestBytes))
+
+	assert.Equal(t, http.StatusGatewayTimeout, w.Code)
+	assert.True(t, ok)
+	assert.Equal(t, usage.NoBody(), u)
 }

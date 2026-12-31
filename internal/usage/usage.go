@@ -3,31 +3,33 @@
 package usage
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"mime"
 	"net/http"
-	"strings"
 	"sync"
 )
 
-// MaxParseBytes is the most the parser holds at once. A longer JSON usage
-// object or SSE line is skipped; the body is still passed through and
-// counted.
+// MaxParseBytes is the most the parser holds at once. A longer usage object
+// is skipped; the body is still passed through and counted.
 const MaxParseBytes = 64 << 10
 
-// Usage is the token and byte volume of one response. Incomplete is set
-// when the body did not end cleanly: the caller left, the upstream broke,
-// or no first piece arrived.
+// maxKeyBytes is enough to tell the keys the parser looks for apart.
+const maxKeyBytes = 32
+
+// Usage is the token and byte volume of one response. InputTokens includes
+// tokens written to or read from the provider's prompt cache. Incomplete is
+// set when the body was not read to a clean end: the caller left, the
+// upstream broke, or no first piece arrived. Reported is set when the
+// response carried token counts, so it separates "0 tokens" from "unknown".
 type Usage struct {
 	InputTokens  int64
 	OutputTokens int64
 	TotalTokens  int64
 	Bytes        int64
 	Incomplete   bool
+	Reported     bool
 }
 
 // NoBody is the usage of a response that never produced a body, such as
@@ -37,45 +39,27 @@ func NoBody() Usage {
 }
 
 // Body wraps a response body. Read returns the upstream bytes unchanged
-// and records usage as they pass. Close finalizes the counts and drops
-// every parse buffer.
+// and records usage as they pass. Close drops the parse buffer.
 type Body struct {
 	inner  io.ReadCloser
-	ctx    context.Context
 	stream bool
+	scan   usageScan
+	line   lineScan
 
-	json jsonScan
-	sse  sseScan
-
-	bytes      int64
-	usage      Usage
-	eof        bool
-	failed     bool
-	closed     bool
-	incomplete bool
-	once       sync.Once
+	bytes  int64
+	tokens tokens
+	eof    bool
+	once   sync.Once
 }
 
 // Wrap returns a Body that observes r. contentType selects JSON or
 // event-stream parsing. A nil r is treated as an empty body.
 func Wrap(r io.ReadCloser, contentType string) *Body {
-	return WrapContext(context.Background(), r, contentType)
-}
-
-// WrapContext is Wrap plus the request context. A cancelled context
-// before a clean end marks the figures incomplete.
-func WrapContext(ctx context.Context, r io.ReadCloser, contentType string) *Body {
 	if r == nil {
 		r = http.NoBody
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return &Body{
-		inner:  r,
-		ctx:    ctx,
-		stream: eventStream(contentType),
-	}
+	stream := eventStream(contentType)
+	return &Body{inner: r, stream: stream, scan: usageScan{wrapped: stream}}
 }
 
 // Read passes bytes through and feeds the parser. The returned slice is
@@ -86,114 +70,47 @@ func (b *Body) Read(p []byte) (int, error) {
 		b.bytes += int64(n)
 		b.feed(p[:n])
 	}
-	switch {
-	case errors.Is(err, io.EOF):
+	if errors.Is(err, io.EOF) {
 		b.eof = true
-		b.finishParse()
-	case err != nil:
-		b.failed = true
 	}
 	return n, err
 }
 
-// Close closes the upstream body and finalizes Usage. A short read, a
-// read error or a cancelled context marks the figures incomplete.
+// Close closes the upstream body and drops the parse buffer.
 func (b *Body) Close() error {
 	var err error
 	b.once.Do(func() {
-		b.finishParse()
-		b.incomplete = b.failed || !b.eof || b.ctx.Err() != nil
-		b.usage.Bytes = b.bytes
-		b.usage.Incomplete = b.incomplete
-		b.drop()
-		b.closed = true
+		b.scan.reset()
 		err = b.inner.Close()
 	})
 	return err
 }
 
-// Usage returns the counts collected so far. After Close the figures
-// include Incomplete when the body did not end cleanly.
+// Usage returns the counts collected so far. They are Incomplete until the
+// body was read to its end. A caller that leaves after that does not change
+// them.
 func (b *Body) Usage() Usage {
-	u := b.usage
+	u := b.tokens.usage()
 	u.Bytes = b.bytes
-	if b.closed {
-		u.Incomplete = b.incomplete
-		return u
-	}
-	u.Incomplete = b.failed || b.ctx.Err() != nil
+	u.Incomplete = !b.eof
 	return u
 }
 
 // Buffered reports how many parser bytes are currently held. The value
 // stays at or below MaxParseBytes.
 func (b *Body) Buffered() int {
-	n := b.json.held()
-	if m := b.sse.held(); m > n {
-		n = m
-	}
-	return n
+	return len(b.scan.key) + len(b.scan.object)
 }
 
 func (b *Body) feed(p []byte) {
-	if b.stream {
-		b.sse.feed(p, b.applyEvent)
-		return
+	for _, c := range p {
+		if b.stream && !b.line.data(c) {
+			// Every event line is a JSON document of its own.
+			b.scan.reset()
+			continue
+		}
+		b.scan.next(c, b.tokens.apply)
 	}
-	b.json.feed(p, b.applyUsage)
-}
-
-func (b *Body) finishParse() {
-	if b.stream {
-		b.sse.finish(b.applyEvent)
-	}
-}
-
-func (b *Body) applyEvent(payload []byte) {
-	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
-		return
-	}
-	var ev struct {
-		Usage   *rawUsage `json:"usage"`
-		Message *struct {
-			Usage *rawUsage `json:"usage"`
-		} `json:"message"`
-	}
-	if err := json.Unmarshal(payload, &ev); err != nil {
-		return
-	}
-	if ev.Message != nil && ev.Message.Usage != nil {
-		b.applyUsage(*ev.Message.Usage)
-	}
-	if ev.Usage != nil {
-		b.applyUsage(*ev.Usage)
-	}
-}
-
-func (b *Body) applyUsage(raw rawUsage) {
-	if raw.InputTokens != nil {
-		b.usage.InputTokens = *raw.InputTokens
-	}
-	if raw.PromptTokens != nil {
-		b.usage.InputTokens = *raw.PromptTokens
-	}
-	if raw.OutputTokens != nil {
-		b.usage.OutputTokens = *raw.OutputTokens
-	}
-	if raw.CompletionTokens != nil {
-		b.usage.OutputTokens = *raw.CompletionTokens
-	}
-	switch {
-	case raw.TotalTokens != nil:
-		b.usage.TotalTokens = *raw.TotalTokens
-	case b.usage.InputTokens > 0 || b.usage.OutputTokens > 0:
-		b.usage.TotalTokens = b.usage.InputTokens + b.usage.OutputTokens
-	}
-}
-
-func (b *Body) drop() {
-	b.json.reset()
-	b.sse.reset()
 }
 
 func eventStream(contentType string) bool {
@@ -205,36 +122,104 @@ func eventStream(contentType string) bool {
 // response content never lands on the struct.
 type rawUsage struct {
 	InputTokens      *int64 `json:"input_tokens"`
+	CacheWriteTokens *int64 `json:"cache_creation_input_tokens"`
+	CacheReadTokens  *int64 `json:"cache_read_input_tokens"`
 	OutputTokens     *int64 `json:"output_tokens"`
 	PromptTokens     *int64 `json:"prompt_tokens"`
 	CompletionTokens *int64 `json:"completion_tokens"`
 	TotalTokens      *int64 `json:"total_tokens"`
 }
 
-// jsonScan walks a JSON body and captures only a usage object.
-type jsonScan struct {
-	inString   bool
-	escape     bool
-	key        []byte
-	inKey      bool
-	expectKey  bool
-	sawUsage   bool
-	afterColon bool
-	capturing  bool
-	cap        []byte
-	overflow   bool
-	depth      int
-	capString  bool
-	capEscape  bool
+// tokens collects the counts of one response. A stream reports them more
+// than once; a later figure replaces the earlier one.
+type tokens struct {
+	// Anthropic reports cached input next to the input tokens. OpenAI
+	// already includes it in them.
+	input, cacheWrite, cacheRead int64
+	output, total                int64
+	reported                     bool
 }
 
-func (s *jsonScan) feed(p []byte, apply func(rawUsage)) {
-	for _, c := range p {
-		s.byte(c, apply)
+func (t *tokens) apply(raw rawUsage) {
+	set := func(dst, src *int64) {
+		if src != nil {
+			*dst = *src
+			t.reported = true
+		}
+	}
+	set(&t.input, raw.InputTokens)
+	set(&t.input, raw.PromptTokens)
+	set(&t.cacheWrite, raw.CacheWriteTokens)
+	set(&t.cacheRead, raw.CacheReadTokens)
+	set(&t.output, raw.OutputTokens)
+	set(&t.output, raw.CompletionTokens)
+	t.total = t.input + t.cacheWrite + t.cacheRead + t.output
+	set(&t.total, raw.TotalTokens)
+}
+
+func (t *tokens) usage() Usage {
+	return Usage{
+		InputTokens:  t.input + t.cacheWrite + t.cacheRead,
+		OutputTokens: t.output,
+		TotalTokens:  t.total,
+		Reported:     t.reported,
 	}
 }
 
-func (s *jsonScan) byte(c byte, apply func(rawUsage)) {
+const dataField = "data:"
+
+// lineScan finds the payload of the data lines of an event stream.
+type lineScan struct {
+	matched int
+	skip    bool
+}
+
+// data reports whether c belongs to the payload of a data line.
+func (l *lineScan) data(c byte) bool {
+	switch {
+	case c == '\n' || c == '\r':
+		*l = lineScan{}
+		return false
+	case l.skip:
+		return false
+	case l.matched == len(dataField):
+		return true
+	case c == dataField[l.matched]:
+		l.matched++
+	default:
+		l.skip = true
+	}
+	return false
+}
+
+// usageScan walks a JSON document and captures only the provider's usage
+// object. It goes by position, so a "usage" key inside the content, such as
+// a tool call argument, is not mistaken for it.
+type usageScan struct {
+	// wrapped also accepts usage one level down in "message" (Anthropic
+	// message_start) or "response" (OpenAI Responses API) stream events.
+	wrapped bool
+
+	depth     int
+	inWrapper bool // the open object at depth 2 is such a wrapper
+	inString  bool
+	escape    bool
+	expectKey bool
+	inKey     bool
+	key       []byte // last key read where usage may appear
+
+	capturing   bool
+	object      []byte
+	objectDepth int
+	overflow    bool
+}
+
+// reset makes the scan ready for the next document and drops its buffers.
+func (s *usageScan) reset() {
+	*s = usageScan{wrapped: s.wrapped}
+}
+
+func (s *usageScan) next(c byte, apply func(rawUsage)) {
 	if s.capturing {
 		s.capture(c, apply)
 		return
@@ -243,186 +228,98 @@ func (s *jsonScan) byte(c byte, apply func(rawUsage)) {
 		s.stringByte(c)
 		return
 	}
-	if s.afterColon && s.sawUsage && c == '{' {
-		s.startCapture()
-		s.capture(c, apply)
+	switch c {
+	case '"':
+		s.inString = true
+		s.inKey = s.expectKey
+		s.expectKey = false
+		if s.inKey {
+			s.key = s.key[:0]
+		}
+	case '{':
+		if s.usageLevel() && string(s.key) == "usage" {
+			s.capturing = true
+			s.capture(c, apply)
+			return
+		}
+		s.open()
+		s.inWrapper = s.inWrapper || s.depth == 2 && s.wrapped &&
+			(string(s.key) == "message" || string(s.key) == "response")
+		s.expectKey = s.usageLevel()
+		s.key = s.key[:0]
+	case '[':
+		s.open()
+		s.key = s.key[:0]
+	case '}', ']':
+		if s.depth == 2 {
+			s.inWrapper = false
+		}
+		s.depth--
+		s.expectKey = false
+		s.key = s.key[:0]
+	case ',':
+		s.expectKey = s.usageLevel()
+		s.key = s.key[:0]
+	}
+}
+
+func (s *usageScan) open() {
+	s.depth++
+	s.expectKey = false
+}
+
+// usageLevel reports whether a usage object may appear at this depth.
+func (s *usageScan) usageLevel() bool {
+	return s.depth == 1 || s.depth == 2 && s.inWrapper
+}
+
+// stringByte handles a byte inside a string. Only keys are kept, and only
+// where usage may appear.
+func (s *usageScan) stringByte(c byte) {
+	switch {
+	case s.escape:
+		s.escape = false
+	case c == '\\':
+		s.escape = true
+	case c == '"':
+		s.inString = false
+		s.inKey = false
+		return
+	}
+	if s.inKey && len(s.key) < maxKeyBytes {
+		s.key = append(s.key, c)
+	}
+}
+
+// capture collects the usage object up to its closing brace.
+func (s *usageScan) capture(c byte, apply func(rawUsage)) {
+	if len(s.object) >= MaxParseBytes {
+		s.overflow = true
+		s.object = nil
+	}
+	if !s.overflow {
+		s.object = append(s.object, c)
+	}
+	if s.inString {
+		s.stringByte(c)
 		return
 	}
 	switch c {
 	case '"':
 		s.inString = true
-		s.escape = false
-		if s.expectKey {
-			s.inKey = true
-			s.key = s.key[:0]
-		}
-	case ':':
-		if s.sawUsage {
-			s.afterColon = true
-		}
-		s.expectKey = false
-	case '{', '[':
-		s.expectKey = c == '{'
-		s.sawUsage = false
-		s.afterColon = false
-	case ',':
-		s.expectKey = true
-		s.sawUsage = false
-		s.afterColon = false
-	case ' ', '\t', '\n', '\r':
-	default:
-		if s.afterColon && s.sawUsage {
-			// usage was not an object (null or a number). Ignore it.
-			s.sawUsage = false
-			s.afterColon = false
-		}
-		if c == '}' || c == ']' {
-			s.expectKey = false
-		}
-	}
-}
-
-func (s *jsonScan) stringByte(c byte) {
-	if s.escape {
-		s.escape = false
-		if s.inKey && len(s.key) < 32 {
-			s.key = append(s.key, c)
-		}
-		return
-	}
-	if c == '\\' {
-		s.escape = true
-		return
-	}
-	if c == '"' {
-		s.inString = false
-		if s.inKey {
-			s.sawUsage = string(s.key) == "usage"
-			s.inKey = false
-			s.expectKey = false
-		}
-		return
-	}
-	if s.inKey && len(s.key) < 32 {
-		s.key = append(s.key, c)
-	}
-}
-
-func (s *jsonScan) startCapture() {
-	s.capturing = true
-	s.cap = s.cap[:0]
-	s.overflow = false
-	s.depth = 0
-	s.capString = false
-	s.capEscape = false
-	s.sawUsage = false
-	s.afterColon = false
-}
-
-func (s *jsonScan) capture(c byte, apply func(rawUsage)) {
-	if !s.overflow {
-		if len(s.cap) >= MaxParseBytes {
-			s.overflow = true
-			s.cap = s.cap[:0]
-		} else {
-			s.cap = append(s.cap, c)
-		}
-	}
-	if s.capString {
-		if s.capEscape {
-			s.capEscape = false
-			return
-		}
-		if c == '\\' {
-			s.capEscape = true
-			return
-		}
-		if c == '"' {
-			s.capString = false
-		}
-		return
-	}
-	switch c {
-	case '"':
-		s.capString = true
 	case '{':
-		s.depth++
+		s.objectDepth++
 	case '}':
-		s.depth--
-		if s.depth == 0 {
-			s.capturing = false
-			if !s.overflow {
-				var raw rawUsage
-				if err := json.Unmarshal(s.cap, &raw); err == nil {
-					apply(raw)
-				}
-			}
-			s.cap = s.cap[:0]
+		s.objectDepth--
+		if s.objectDepth > 0 {
+			return
 		}
-	}
-}
-
-func (s *jsonScan) held() int {
-	return len(s.key) + len(s.cap)
-}
-
-func (s *jsonScan) reset() {
-	s.key = nil
-	s.cap = nil
-	s.inKey = false
-	s.capturing = false
-}
-
-// sseScan splits an event stream into lines and parses data payloads.
-type sseScan struct {
-	line     []byte
-	overflow bool
-}
-
-func (s *sseScan) feed(p []byte, apply func([]byte)) {
-	for _, c := range p {
-		if s.overflow {
-			if c == '\n' {
-				s.overflow = false
-			}
-			continue
+		var raw rawUsage
+		if !s.overflow && json.Unmarshal(s.object, &raw) == nil {
+			apply(raw)
 		}
-		if c == '\n' {
-			s.emit(apply)
-			continue
-		}
-		if len(s.line) >= MaxParseBytes {
-			s.overflow = true
-			s.line = s.line[:0]
-			continue
-		}
-		s.line = append(s.line, c)
+		s.capturing, s.overflow = false, false
+		s.object = nil
+		s.key = s.key[:0]
 	}
-}
-
-func (s *sseScan) finish(apply func([]byte)) {
-	if !s.overflow && len(s.line) > 0 {
-		s.emit(apply)
-	}
-	s.line = s.line[:0]
-	s.overflow = false
-}
-
-func (s *sseScan) emit(apply func([]byte)) {
-	line := strings.TrimSuffix(string(s.line), "\r")
-	s.line = s.line[:0]
-	payload, ok := strings.CutPrefix(line, "data:")
-	if !ok {
-		return
-	}
-	apply([]byte(strings.TrimSpace(payload)))
-}
-
-func (s *sseScan) held() int {
-	return len(s.line)
-}
-
-func (s *sseScan) reset() {
-	s.line = nil
-	s.overflow = false
 }
