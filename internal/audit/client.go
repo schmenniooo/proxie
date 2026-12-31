@@ -18,7 +18,7 @@ const (
 	pathRegister  = "/v1/keys"
 	pathBatches   = "/v1/batches"
 	pathHeartbeat = "/v1/heartbeats"
-	ingestHeader  = "X-Audit-Ingest-Key"
+	tokenHeader   = "X-Audit-Ingest-Key"
 )
 
 // errRejected marks an answer that refuses the content of a request, so
@@ -26,29 +26,29 @@ const (
 var errRejected = errors.New("audit: backend rejected the request")
 
 // Client posts signed batches, heartbeats and key registration to the
-// audit backend. The ingest key is sent as a header and never logged.
+// audit backend. The backend API token is sent as a header and never logged.
 type Client struct {
-	base    *url.URL
-	ingest  string
-	http    *http.Client
-	timeout time.Duration
+	base     *url.URL
+	apiToken string
+	http     *http.Client
+	timeout  time.Duration
 }
 
 // NewClient builds an ingest client. backend is the audit backend base URL.
-func NewClient(backend *url.URL, ingestKey string, timeout time.Duration) *Client {
+func NewClient(backend *url.URL, apiToken string, timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
 	return &Client{
-		base:    backend,
-		ingest:  ingestKey,
-		timeout: timeout,
-		http:    &http.Client{Timeout: timeout},
+		base:     backend,
+		apiToken: apiToken,
+		timeout:  timeout,
+		http:     &http.Client{Timeout: timeout},
 	}
 }
 
 // Register publishes the host public key. token is an optional one-time
-// registration token; the ingest key is always sent.
+// registration token; the backend API token is always sent.
 func (c *Client) Register(ctx context.Context, signer *Signer, token string) error {
 	body := map[string]any{
 		"key_id":     signer.KeyID(),
@@ -94,7 +94,7 @@ func (c *Client) post(ctx context.Context, path string, payload any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(ingestHeader, c.ingest)
+	req.Header.Set(tokenHeader, c.apiToken)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err

@@ -158,7 +158,7 @@ func newEmitter(cfg *config.Config, logger *slog.Logger) (*audit.BatchEmitter, e
 	}
 	emitter, err := audit.NewEmitter(audit.Options{
 		BackendURL:        cfg.Audit.BackendURL.URL,
-		IngestKey:         cfg.Audit.IngestKey,
+		BackendAPIToken:   cfg.Audit.BackendAPIToken,
 		RegisterToken:     cfg.Audit.RegisterToken,
 		Signer:            signer,
 		BufferSize:        cfg.Audit.BufferSize,

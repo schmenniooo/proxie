@@ -24,7 +24,7 @@ then to its default. When audit is off, environment tenants use PROXIE_API_KEY_<
 When PROXIE_AUDIT_ENABLED is true, callers come from the read-only
 Postgres directory at PROXIE_TENANT_STORE_URL. The admin listener uses
 PROXIE_ADMIN_API_TOKEN, environment only. It is not a tenant key. The
-API key resolves the tenant and the agent. PROXIE_AUDIT_INGEST_KEY and
+API key resolves the tenant and the agent. PROXIE_AUDIT_BACKEND_API_TOKEN and
 PROXIE_AUDIT_HOST_KEY are environment only.`
 
 // CLI is the root command. The embedded config makes every setting a flag

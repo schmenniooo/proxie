@@ -207,9 +207,9 @@ to the same tenant and agent. When audit is on, each store row is one
 caller app.
 
 When `PROXIE_AUDIT_ENABLED` is true, startup requires
-`PROXIE_AUDIT_BACKEND_URL`, `PROXIE_AUDIT_INGEST_KEY` and
+`PROXIE_AUDIT_BACKEND_URL`, `PROXIE_AUDIT_BACKEND_API_TOKEN` and
 `PROXIE_TENANT_STORE_URL` and a host key, and reports every missing or
-invalid value together. The ingest key is environment only and is never
+invalid value together. The backend API token is environment only and is never
 logged.
 
 ### Sending audit events
@@ -344,7 +344,7 @@ variable below except the per-tenant ones has a flag of the same name in
 kebab case (`PROXIE_CACHE_TTL` is `--cache-ttl`, `PROXIE_LOG_FILE` is
 `--log-file`). A flag wins over its variable, which wins over the default.
 Tenant keys, per-tenant upstream URLs, `PROXIE_ADMIN_API_TOKEN`,
-`PROXIE_AUDIT_INGEST_KEY`, `PROXIE_AUDIT_HOST_KEY` and
+`PROXIE_AUDIT_BACKEND_API_TOKEN`, `PROXIE_AUDIT_HOST_KEY` and
 `PROXIE_AUDIT_REGISTER_TOKEN` are env only: a secret on a command line would
 show up in the process list.
 
@@ -379,19 +379,19 @@ show up in the process list.
 ### Audit settings
 
 Everything audit mode needs. All of it is unused while `PROXIE_AUDIT_ENABLED`
-is `false`. With audit on, set the backend URL, the ingest key, the tenant
+is `false`. With audit on, set the backend URL, the backend API token, the tenant
 store URL and one host key source; the rest has defaults. The backend URL is
 where events are sent. The tenant store is where callers are looked up on
 every request, so the two are separate.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `PROXIE_AUDIT_ENABLED` | Require the audit backend URL, ingest key and tenant store URL. Callers then come from Postgres. Local `task run` leaves this off | `false` |
+| `PROXIE_AUDIT_ENABLED` | Require the audit backend URL, its API token and tenant store URL. Callers then come from Postgres. Local `task run` leaves this off | `false` |
 | `PROXIE_TENANT_STORE_URL` | Postgres URL of the read-only caller directory, including username and password (`postgres://user:password@host:5432/db`). URL-encode special characters in the password. Unused when audit is off | required when audit is enabled |
 | `PROXIE_AUDIT_BACKEND_URL` | Audit backend base URL (`http`/`https`) | required when audit is enabled |
-| `PROXIE_AUDIT_INGEST_KEY` | Credential for the audit backend. Env only | required when audit is enabled |
+| `PROXIE_AUDIT_BACKEND_API_TOKEN` | Credential for the audit backend. Env only | required when audit is enabled |
 | `PROXIE_AUDIT_HOST_KEY_FILE` | File with the Ed25519 host private key, mode 0600 | one host key source is required when audit is enabled |
-| `PROXIE_AUDIT_HOST_KEY` | The host private key itself (hex, base64 or PEM). Env only | empty |
+| `PROXIE_AUDIT_HOST_KEY` | The host private key itself (hex, base64 or PEM). Env only. For platforms without secret files, such as Railway | empty |
 | `PROXIE_AUDIT_REGISTER_TOKEN` | Optional one-time token for registering the host key. Env only | empty |
 | `PROXIE_AUDIT_BUFFER_SIZE` | Ring buffer capacity in events | `1024` |
 | `PROXIE_AUDIT_BATCH_SIZE` | Max events in one signed batch | `32` |

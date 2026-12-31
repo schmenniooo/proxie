@@ -100,14 +100,14 @@ type Audit struct {
 	// Enabled turns on the audit backend settings and the Postgres
 	// caller directory. When false, the other settings here and
 	// Config.TenantStoreURL may stay unset, and callers come from the environment.
-	Enabled bool `name:"enabled" env:"PROXIE_AUDIT_ENABLED" default:"false" help:"Require the audit backend URL, ingest key and tenant store URL."`
+	Enabled bool `name:"enabled" env:"PROXIE_AUDIT_ENABLED" default:"false" help:"Require the audit backend URL, its API token and tenant store URL."`
 
 	// BackendURL is the ingest endpoint of the audit backend.
 	BackendURL URL `name:"backend-url" env:"PROXIE_AUDIT_BACKEND_URL" placeholder:"URL" help:"Audit backend base URL (http/https). Required when audit is enabled."`
 
-	// IngestKey authenticates this process to the audit backend.
+	// BackendAPIToken authenticates this process to the audit backend.
 	// Env only, so it never appears on the command line.
-	IngestKey string `kong:"-"`
+	BackendAPIToken string `kong:"-"`
 
 	// HostKeyFile is the path of the Ed25519 host private key.
 	// The file must be mode 0600. The key itself is never logged.
@@ -213,7 +213,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("admin_api_token_set", c.AdminAPIToken != ""),
 		slog.Bool("audit_enabled", c.Audit.Enabled),
 		slog.String("audit_backend_url", redactURL(c.Audit.BackendURL.URL)),
-		slog.Bool("audit_ingest_key_set", c.Audit.IngestKey != ""),
+		slog.Bool("audit_backend_api_token_set", c.Audit.BackendAPIToken != ""),
 		slog.String("audit_host_key_file", c.Audit.HostKeyFile),
 		slog.Bool("audit_host_key_set", c.Audit.HostKey != "" || c.Audit.HostKeyFile != "" || c.Audit.HostKeyCredential),
 		slog.Bool("audit_register_token_set", c.Audit.RegisterToken != ""),
@@ -412,9 +412,9 @@ func (v *validator) checkURL(name string, u URL, schemes ...string) bool {
 
 // audit loads the audit settings. They are required together when audit is
 // enabled, and Complete reports every missing or invalid one at once. The
-// ingest key is environment only. Errors never repeat a key or a URL.
+// backend API token is environment only. Errors never repeat a key or a URL.
 func (v *validator) audit(c *Config) {
-	c.Audit.IngestKey = strings.TrimSpace(v.vars["PROXIE_AUDIT_INGEST_KEY"])
+	c.Audit.BackendAPIToken = strings.TrimSpace(v.vars["PROXIE_AUDIT_BACKEND_API_TOKEN"])
 	c.Audit.HostKey = strings.TrimSpace(v.vars["PROXIE_AUDIT_HOST_KEY"])
 	c.Audit.RegisterToken = strings.TrimSpace(v.vars["PROXIE_AUDIT_REGISTER_TOKEN"])
 	c.Audit.HostKeyFile = strings.TrimSpace(c.Audit.HostKeyFile)
@@ -429,9 +429,9 @@ func (v *validator) audit(c *Config) {
 	} else {
 		v.checkURL(label("Audit.BackendURL"), c.Audit.BackendURL, "http", "https")
 	}
-	const ingest = "PROXIE_AUDIT_INGEST_KEY"
-	if c.Audit.IngestKey == "" {
-		v.fail(ingest, "required when audit is enabled")
+	const token = "PROXIE_AUDIT_BACKEND_API_TOKEN"
+	if c.Audit.BackendAPIToken == "" {
+		v.fail(token, "required when audit is enabled")
 	}
 	if c.Audit.HostKey == "" && c.Audit.HostKeyFile == "" {
 		c.Audit.HostKeyCredential = audit.HasHostKeyCredential(v.vars["CREDENTIALS_DIRECTORY"])
@@ -439,16 +439,16 @@ func (v *validator) audit(c *Config) {
 	if c.Audit.HostKey == "" && c.Audit.HostKeyFile == "" && !c.Audit.HostKeyCredential {
 		v.fail("PROXIE_AUDIT_HOST_KEY", "required when audit is enabled (or set --audit-host-key-file, or the systemd credential audit-host-key)")
 	}
-	if c.Audit.IngestKey == "" {
+	if c.Audit.BackendAPIToken == "" {
 		return
 	}
-	if c.Audit.IngestKey == c.AdminAPIToken && c.AdminAPIToken != "" {
-		v.fail(ingest, "must not be the admin token")
+	if c.Audit.BackendAPIToken == c.AdminAPIToken && c.AdminAPIToken != "" {
+		v.fail(token, "must not be the admin token")
 	}
 	for _, tenant := range slices.Sorted(maps.Keys(c.Tenants)) {
 		for _, key := range c.Tenants[tenant].Keys {
-			if key == c.Audit.IngestKey {
-				v.fail(ingest, "must not be a key of tenant %q", tenant)
+			if key == c.Audit.BackendAPIToken {
+				v.fail(token, "must not be a key of tenant %q", tenant)
 				return
 			}
 		}

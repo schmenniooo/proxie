@@ -53,7 +53,7 @@ type Detail struct {
 // Options configures the batch emitter.
 type Options struct {
 	BackendURL        *url.URL
-	IngestKey         string
+	BackendAPIToken   string
 	RegisterToken     string
 	Signer            *Signer
 	BufferSize        int
@@ -141,7 +141,7 @@ func NewEmitter(opts Options) (*BatchEmitter, error) {
 	}
 	client := opts.Client
 	if client == nil {
-		client = NewClient(opts.BackendURL, opts.IngestKey, 5*time.Second)
+		client = NewClient(opts.BackendURL, opts.BackendAPIToken, 5*time.Second)
 	}
 	binary := opts.BinaryHash
 	if binary == "" {

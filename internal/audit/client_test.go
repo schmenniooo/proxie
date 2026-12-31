@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestClientSendsIngestKeyAndSignedBatch(t *testing.T) {
+func TestClientSendsBackendAPITokenAndSignedBatch(t *testing.T) {
 	var gotKey string
 	var gotBatch audit.Batch
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

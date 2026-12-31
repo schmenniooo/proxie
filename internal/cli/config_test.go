@@ -16,10 +16,10 @@ func TestConfigText(t *testing.T) {
 	code, stdout, _ := run(t.Context(), "config", "--addr", ":9000")
 
 	assert.Equal(t, 0, code)
-	assert.Contains(t, stdout, "tenants.acme.keys          1\n")
-	assert.Contains(t, stdout, "tenants.acme.upstream_url  https://api.example.com\n")
-	assert.Contains(t, stdout, "addr                       :9000\n", "flags win over env vars")
-	assert.Contains(t, stdout, "key_headers                content-type,anthropic-version,anthropic-beta\n")
+	assert.Contains(t, stdout, "tenants.acme.keys            1\n")
+	assert.Contains(t, stdout, "tenants.acme.upstream_url    https://api.example.com\n")
+	assert.Contains(t, stdout, "addr                         :9000\n", "flags win over env vars")
+	assert.Contains(t, stdout, "key_headers                  content-type,anthropic-version,anthropic-beta\n")
 }
 
 func TestConfigJSON(t *testing.T) {

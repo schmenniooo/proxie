@@ -16,7 +16,7 @@ func startEmitter(t *testing.T, backend *fakeBackend, buf, batch int) *audit.Bat
 	t.Helper()
 	em, err := audit.NewEmitter(audit.Options{
 		BackendURL:        backend.URL,
-		IngestKey:         "ingest-secret",
+		BackendAPIToken:   "ingest-secret",
 		Signer:            testSigner(t),
 		BufferSize:        buf,
 		BatchSize:         batch,
