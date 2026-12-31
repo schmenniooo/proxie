@@ -296,10 +296,11 @@ never share an entry.
 
 ## Token counts
 
-`internal/usage` wraps the response body in the proxy handler, outside the
-cache, so hits, misses and bypasses are counted the same way. Bytes pass
-through unchanged and unbuffered. Only numbers are kept: at most the usage
-object itself (64 KiB) is held while it is parsed.
+`internal/usage` wraps the body of the response that goes back to the caller,
+whether it comes from the provider or from the cache. A cache hit therefore
+repeats the counts of the original response, although the provider was not
+called. Bytes pass through unchanged and unbuffered. Only numbers are kept: at
+most the usage object itself (64 KiB) is held while it is parsed.
 
 - JSON: the top-level `usage` object. A `usage` key inside the content, such
   as a tool call argument, is ignored.
