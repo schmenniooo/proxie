@@ -153,7 +153,7 @@ func (l *Layer) coalesce(ctx context.Context, tenant config.Tenant, r *http.Requ
 		return Outcome{Status: Miss}, errors.New("coalesced upstream result is missing")
 	}
 	// The caller writes this response and closes its body.
-	return Outcome{Response: shared.replay(), Status: Miss, Shared: !first}, nil //nolint:bodyclose // caller closes
+	return Outcome{Response: shared.replay(), Status: Miss, Shared: !first, Body: shared.body}, nil //nolint:bodyclose // caller closes
 }
 
 // abandon deals with a result that no caller took. A live stream is closed,

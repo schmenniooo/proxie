@@ -222,7 +222,7 @@ The middleware runs after the key check and emits in a `defer`.
   (`503`), has no tenant and produces no event. The access log still has it.
   An unknown path with a valid key is recorded as `404`.
 - `status`, `bytes` and `cache` are what the caller got. A caller who left
-  before the response is recorded as `408`.
+  before the response, also during the upload, is recorded as `408`.
 - `error_class` is empty, `timeout`, `canceled` (the caller left),
   `invalid_request` or `upstream_unreachable` (also a response that broke
   mid-way). An error status sent by the provider is not an error class.
@@ -380,7 +380,8 @@ most the usage object itself (64 KiB) is held while it is parsed.
 - `Incomplete` is true when the body was not read to a clean end: the caller
   left, the upstream broke, or no response arrived. It is also true when an
   Anthropic stream ends without its final counts, for example after an error
-  event.
+  event. A shared response is counted from proxie's own copy, so its counts are
+  complete also when the caller leaves while receiving it.
 - `Repeated` is true when the request did not spend the tokens itself: a cache
   hit, a shared response that another waiting caller already received, or a
   method other than POST, which reads a stored result such as a finished

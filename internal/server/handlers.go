@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -107,6 +108,12 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 		body, err := proxy.ReadBody(c.Request, maxRequestBytes)
 		if err != nil {
 			failed = true
+			if ctx.Err() != nil {
+				// net/http cancels ctx when reading from the caller fails.
+				setErrorClass(c, audit.ErrorCanceled)
+				c.AbortWithStatus(http.StatusRequestTimeout)
+				return
+			}
 			setErrorClass(c, audit.ErrorInvalidRequest)
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "could not read request body"})
 			return
@@ -157,12 +164,16 @@ func proxyHandler(logger *slog.Logger, trips RoundTripper, maxRequestBytes int64
 		res.Response.Body = counted
 		defer func() {
 			u := counted.Usage()
-			u.Repeated = repeated
-			c.Set(usageKey, u)
 			if u.Incomplete && ctx.Err() != nil {
 				// Cancelling the upstream request can look like a clean end.
 				setErrorClass(c, audit.ErrorCanceled)
 			}
+			if u.Incomplete && res.Body != nil {
+				// The caller left, but the call is finished and has its counts.
+				u = countAll(bytes.NewReader(res.Body), res.Response.Header)
+			}
+			u.Repeated = repeated
+			c.Set(usageKey, u)
 		}()
 		// WriteResponse closes the body too; closing twice is harmless and
 		// keeps the release visible here. The close after a full read is
@@ -200,9 +211,7 @@ func errorClass(ctx context.Context, err error) string {
 // is attributed to it.
 func abandonedCall(logger *slog.Logger, emitter audit.Emitter, f audit.Fields) func(*http.Response) {
 	return func(resp *http.Response) {
-		body := usage.Wrap(context.Background(), resp.Body, resp.Header.Get("Content-Type"))
-		_, _ = io.Copy(io.Discard, body)
-		u := body.Usage()
+		u := countAll(resp.Body, resp.Header)
 		f.Type = audit.TypeUpstreamCall
 		f.Status = resp.StatusCode
 		f.Bytes = u.Bytes
@@ -211,6 +220,13 @@ func abandonedCall(logger *slog.Logger, emitter audit.Emitter, f audit.Fields) f
 		f.Tokens = tokenUsage(u)
 		emitEvent(logger, emitter, f)
 	}
+}
+
+// countAll returns the usage of a whole response body that is held in memory.
+func countAll(r io.Reader, header http.Header) usage.Usage {
+	body := usage.Wrap(context.Background(), io.NopCloser(r), header.Get("Content-Type"))
+	_, _ = io.Copy(io.Discard, body)
+	return body.Usage()
 }
 
 // matchedPrefix returns the proxy prefix of path, or "" when path is not

@@ -74,10 +74,13 @@ type Layer struct {
 // not. Status is set in both cases, so a caller that turns the error into
 // its own response can still label it. Shared is set when another caller
 // already received this upstream response, so its cost is not counted twice.
+// Body is the whole response body when the call was shared, else nil. It has
+// the token counts also when the caller leaves while receiving Response.
 type Outcome struct {
 	Response *http.Response
 	Status   string
 	Shared   bool
+	Body     []byte
 }
 
 // NewLayer returns a Layer. A nil logger uses slog.Default.

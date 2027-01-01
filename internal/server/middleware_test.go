@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -614,7 +616,7 @@ func TestAuditRecordsOneEventPerOutcome(t *testing.T) {
 // errReader fails on the first read.
 type errReader struct{}
 
-func (errReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("malformed chunk") }
 
 func TestAuditIgnoresRequestsWithoutIdentity(t *testing.T) {
 	var log eventLog
@@ -678,6 +680,64 @@ func TestAuditRecordsCallerThatHangsUp(t *testing.T) {
 		assert.Equal(t, audit.ErrorCanceled, ev.Meta.ErrorClass)
 		assert.True(t, ev.Meta.Tokens.Incomplete)
 	})
+}
+
+// cutWriter is a caller that leaves after the first piece of the response.
+type cutWriter struct {
+	*httptest.ResponseRecorder
+	leave context.CancelFunc
+}
+
+func (w cutWriter) Write(p []byte) (int, error) {
+	if w.Body.Len() > 0 {
+		w.leave()
+		return 0, errors.New("broken pipe")
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestAuditCountsSharedCallWhenItsOwnerLeavesMidResponse(t *testing.T) {
+	var log eventLog
+	reply := `{"data":"` + strings.Repeat("x", 200<<10) + `","usage":{"input_tokens":3,"output_tokens":4}}`
+	engine := newAuditProxy(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, reply)
+	}), &log)
+	ctx, leave := context.WithCancel(t.Context())
+	w := cutWriter{httptest.NewRecorder(), leave}
+
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+		engine.ServeHTTP(w, newBodyRequest(t, http.MethodPost, "/v1/upstream/v1/embeddings", `{}`).WithContext(ctx))
+	})
+
+	ev := log.only(t)
+	assert.Equal(t, audit.ErrorCanceled, ev.Meta.ErrorClass)
+	assert.EqualValues(t, w.Body.Len(), ev.Meta.Bytes)
+	assert.Less(t, w.Body.Len(), len(reply))
+	assert.Equal(t, audit.TokenUsage{Input: 3, Output: 4, Total: 7, Reported: true}, ev.Meta.Tokens)
+}
+
+func TestAuditRecordsCallerThatHangsUpDuringTheUpload(t *testing.T) {
+	// The body limit of the server is 1 KiB, so the second body is streamed.
+	for name, size := range map[string]int{"buffered body": 1000, "oversize body": 100 << 10} {
+		t.Run(name, func(t *testing.T) {
+			var log eventLog
+			proxie := httptest.NewServer(newAuditProxy(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+			}), &log))
+			t.Cleanup(proxie.Close)
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", proxie.Listener.Addr().String())
+			require.NoError(t, err)
+			_, err = fmt.Fprintf(conn, "POST /v1/upstream/x HTTP/1.1\r\nHost: p\r\n%s: %s\r\nContent-Length: %d\r\n\r\n%s",
+				auth.Header, testKey, size, strings.Repeat("x", size/2))
+			require.NoError(t, err)
+			require.NoError(t, conn.Close())
+
+			require.Eventually(t, func() bool { return len(log.all()) == 1 }, 5*time.Second, 5*time.Millisecond)
+			ev := log.only(t)
+			assert.Equal(t, http.StatusRequestTimeout, ev.Meta.Status)
+			assert.Equal(t, audit.ErrorCanceled, ev.Meta.ErrorClass)
+		})
+	}
 }
 
 func TestAuditMarksTokensTheRequestDidNotSpend(t *testing.T) {
