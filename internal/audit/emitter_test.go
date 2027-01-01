@@ -478,3 +478,111 @@ func mustHash(t *testing.T, list any) string {
 	require.NoError(t, err)
 	return h
 }
+
+func TestPingAsksTheBackendWithASignedHeartbeat(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 16, 8) // one heartbeat an hour
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	waitForStart(t, backend)
+
+	require.NoError(t, em.Ping(t.Context()))
+	_, beats := backend.snapshot()
+	assert.Len(t, beats, 2)
+
+	backend.setFail(true)
+	require.Error(t, em.Ping(t.Context()))
+	assert.Equal(t, audit.StatusDegraded, em.Status().State)
+
+	backend.setFail(false)
+	require.NoError(t, em.Ping(t.Context()))
+	assert.Equal(t, audit.StatusUp, em.Status().State)
+}
+
+func TestPingEndsWithItsContextWhenTheBackendHangs(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	waitForStart(t, backend)
+	backend.block()
+	t.Cleanup(backend.release)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	require.Error(t, em.Ping(ctx))
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+func TestPingAfterCloseFails(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 16, 8)
+	require.NoError(t, em.Close(t.Context()))
+
+	assert.Error(t, em.Ping(t.Context()))
+}
+
+func TestPingKeepsTheLastStateWhileTheLoopIsBusy(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	require.Eventually(t, func() bool { return !em.Status().LastHeartbeat.IsZero() }, 2*time.Second, time.Millisecond)
+	backend.block()
+	t.Cleanup(backend.release)
+	em.Emit(sampleEvent())
+	require.Eventually(t, func() bool { return backend.batchRequestCount() == 1 }, 2*time.Second, time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	require.NoError(t, em.Ping(ctx), "a busy loop says nothing about the backend")
+	assert.Equal(t, audit.StatusUp, em.Status().State)
+	assert.Zero(t, em.Status().Errors)
+}
+
+func TestPingFailsWhileTheBackendNeverAnswered(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.block()
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	t.Cleanup(backend.release)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	assert.Error(t, em.Ping(ctx))
+}
+
+func TestPingGivesTheHeartbeatItsOwnTime(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	require.Eventually(t, func() bool { return !em.Status().LastHeartbeat.IsZero() }, 2*time.Second, time.Millisecond)
+	backend.block()
+	time.AfterFunc(150*time.Millisecond, backend.release)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	require.NoError(t, em.Ping(ctx))
+	assert.Zero(t, em.Status().Errors)
+	assert.Equal(t, audit.StatusUp, em.Status().State)
+}
+
+func TestUndeliveredGapsStayDegradedUntilTheyAreAccepted(t *testing.T) {
+	backend := newFakeBackend(t)
+	backend.set(func(f *fakeBackend) { f.failGaps, f.rejectModel = true, "bad" })
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	waitForStart(t, backend)
+	bad := sampleEvent()
+	bad.Meta.Model = "bad"
+	em.Emit(bad) // becomes a gap
+	require.Eventually(t, func() bool { return len(em.Detail().Gaps) == 1 }, 2*time.Second, time.Millisecond)
+
+	require.NoError(t, em.Ping(t.Context()))
+	assert.Equal(t, audit.StatusDegraded, em.Status().State, "a heartbeat does not deliver the gap")
+	em.Emit(sampleEvent())
+	require.Eventually(t, func() bool { return em.Status().Sent == 1 }, 2*time.Second, time.Millisecond)
+	assert.Equal(t, audit.StatusDegraded, em.Status().State, "nor does another event")
+
+	backend.set(func(f *fakeBackend) { f.failGaps = false })
+	require.Eventually(t, func() bool { return em.Status().State == audit.StatusUp }, 5*time.Second, 5*time.Millisecond)
+	assert.Empty(t, em.Detail().Gaps)
+}

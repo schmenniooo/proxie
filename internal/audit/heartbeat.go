@@ -1,11 +1,13 @@
 package audit
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
+	"time"
 )
 
 // Heartbeat is the signed liveness message sent about every 15 seconds.
@@ -64,4 +66,21 @@ func (s *Signer) signHeartbeat(binaryHash, epoch string, lastSeqs []LastSeq, ts 
 		TSHost:     ts,
 		HostSig:    s.Sign(DomainHeartbeat, signPayload(binaryHash, hash, epoch, ts, s.keyID)),
 	}, nil
+}
+
+// CheckBackend sends the backend one signed heartbeat without an emitter. Nil
+// means that the backend is reachable and accepts the API token and the host
+// key. The heartbeat has an epoch of its own and no sequence numbers. The key is
+// not registered, because that could use up the one-time registration token. An
+// error wraps ErrUnauthorized when the backend refuses the token or the key.
+func CheckBackend(ctx context.Context, client *Client, signer *Signer) error {
+	binary, err := BinaryHash()
+	if err != nil {
+		return err
+	}
+	hb, err := signer.signHeartbeat(binary, newEventID(), []LastSeq{}, FormatTime(time.Now()))
+	if err != nil {
+		return err
+	}
+	return client.SendHeartbeat(ctx, hb)
 }

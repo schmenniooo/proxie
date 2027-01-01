@@ -34,7 +34,7 @@ func registerRoutes(r *gin.Engine, proxy gin.HandlerFunc) {
 // registerAdminRoutes maps the admin endpoints. The listener is read-only.
 func registerAdminRoutes(r *gin.Engine, logger *slog.Logger, opts AdminOptions) {
 	r.GET("/healthz", healthz)
-	r.GET("/readyz", readyz(logger, opts.Pinger, opts.RedisTimeout))
+	r.GET("/readyz", readyz(logger, opts.Pinger, opts.RedisTimeout, opts.Audit))
 	r.GET("/metrics", gin.WrapH(opts.Metrics.handler()))
 	r.GET("/config", configHandler(opts.Config))
 	r.GET("/tenants", tenantsHandler(opts.Directory))

@@ -24,6 +24,8 @@ const (
 	// closeGrace is how long Close lets a running request finish before the
 	// final flush takes over.
 	closeGrace = 500 * time.Millisecond
+	// pingTimeout bounds the heartbeat that Ping asks for.
+	pingTimeout = 500 * time.Millisecond
 )
 
 // Batch is a signed group of producer events or of gaps. Sequence numbers
@@ -103,9 +105,10 @@ type BatchEmitter struct {
 	lastHB   atomic.Int64
 	degraded atomic.Bool
 
-	wake chan struct{}
-	stop chan struct{}
-	done chan struct{}
+	wake  chan struct{}
+	pings chan chan bool // Ping waits for the loop here, with a buffered answer
+	stop  chan struct{}
+	done  chan struct{}
 
 	// registered is set once the backend is known to have the host key.
 	// Only the loop goroutine uses it.
@@ -124,6 +127,9 @@ type tenantCounters struct {
 
 // errUnsent is returned by Close when events or gaps could not be delivered.
 var errUnsent = errors.New("audit: events or gaps left unsent")
+
+// errPing is returned by Ping when the backend did not accept a heartbeat.
+var errPing = errors.New("audit: backend check failed")
 
 // Compile-time check that *BatchEmitter implements Emitter.
 var _ Emitter = (*BatchEmitter)(nil)
@@ -180,6 +186,7 @@ func NewEmitter(opts Options) (*BatchEmitter, error) {
 		seq:     map[chain]uint64{},
 		tenants: map[string]*tenantCounters{},
 		wake:    make(chan struct{}, 1),
+		pings:   make(chan chan bool),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -300,6 +307,36 @@ func (e *BatchEmitter) Detail() Detail {
 	}
 }
 
+// Ping asks the backend for an answer now: the loop sends it a heartbeat, so
+// nil means that the backend is reachable and accepts the API token and the
+// host key. Like any heartbeat it updates the status. It returns an error when
+// the heartbeat fails or the emitter is closed.
+//
+// The loop sends one request at a time. ctx bounds only the wait for the loop,
+// and the heartbeat then gets its own pingTimeout. A loop that stays busy says
+// nothing about the backend, so Ping returns nil and Status has the last known
+// state. Before the first accepted heartbeat there is none, which is an error.
+func (e *BatchEmitter) Ping(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	ok := make(chan bool, 1)
+	select {
+	case e.pings <- ok:
+	case <-e.done:
+		return errPing
+	case <-ctx.Done():
+		if e.lastHB.Load() == 0 {
+			return errPing
+		}
+		return nil
+	}
+	if !<-ok {
+		return errPing
+	}
+	return nil
+}
+
 // Close stops accepting events and lets the loop send what is pending. It
 // returns nil once everything was sent, the error of ctx when time ran out
 // first, or errUnsent when the backend refused the rest. What is unsent then is
@@ -342,9 +379,9 @@ func (e *BatchEmitter) shutdownContext() context.Context {
 }
 
 // loop is the only goroutine that talks to the backend. It registers the host
-// key, then reacts to five signals until Close: a full batch is waiting
+// key, then reacts to six signals until Close: a full batch is waiting
 // (wake), the flush interval passed, registration is due for a retry, a
-// heartbeat is due, or the emitter stops. On stop it flushes what is pending
+// heartbeat is due, Ping asks for one, or the emitter stops. On stop it flushes what is pending
 // and sends a last heartbeat.
 func (e *BatchEmitter) loop() {
 	defer close(e.done)
@@ -430,6 +467,10 @@ func (e *BatchEmitter) loop() {
 			registerBackoff = nextBackoff(registerBackoff)
 		case <-beat.C:
 			e.sendHeartbeat(ctx)
+		case ok := <-e.pings:
+			pingCtx, cancelPing := context.WithTimeout(ctx, pingTimeout)
+			ok <- e.sendHeartbeat(pingCtx)
+			cancelPing()
 		}
 		// The first registration failed, or the backend lost the key since.
 		if !e.registered && !registerPending {
@@ -460,7 +501,7 @@ func (e *BatchEmitter) register(ctx context.Context) {
 func (e *BatchEmitter) failed(err error) {
 	e.errors.Add(1)
 	e.degraded.Store(true)
-	if errors.Is(err, errUnauthorized) {
+	if errors.Is(err, ErrUnauthorized) {
 		e.registered = false
 	}
 }
@@ -594,7 +635,9 @@ func (e *BatchEmitter) sendFront(ctx context.Context, limit int) (int, error) {
 	e.mu.Unlock()
 	e.registered = true
 	e.sent.Add(uint64(len(events)))
-	e.degraded.Store(false)
+	if len(e.buf.snapshotGaps()) == 0 {
+		e.degraded.Store(false)
+	}
 	e.mu.Lock()
 	for _, ev := range events {
 		tc := e.tenantLocked(ev.TenantID)
@@ -613,8 +656,14 @@ func (e *BatchEmitter) sendFront(ctx context.Context, limit int) (int, error) {
 // alone. Rejected gaps are merged per agent and stay pending, and the others
 // are still tried. Any other failure ends the attempt. The error wraps
 // errRejected only when every unsent gap was rejected, so a retry cannot help.
+//
+// The emitter stays degraded until the backend took every gap, also when it
+// rejects one for good: the loss is then not on record there.
 func (e *BatchEmitter) sendGaps(ctx context.Context) error {
 	gaps := e.buf.takeGaps()
+	if len(gaps) == 0 {
+		return nil
+	}
 	var unsent, rejected []Gap
 	var failure error
 	size := maxGapsPerRequest
@@ -647,6 +696,9 @@ func (e *BatchEmitter) sendGaps(ctx context.Context) error {
 		gaps = gaps[1:]
 	}
 	e.buf.settleGaps(append(mergeByAgent(rejected), unsent...))
+	if failure == nil {
+		e.degraded.Store(false)
+	}
 	return failure
 }
 
@@ -739,7 +791,7 @@ func (e *BatchEmitter) sendHeartbeat(ctx context.Context) bool {
 	}
 	e.registered = true
 	e.lastHB.Store(e.now().UnixNano())
-	if e.buf.len() == 0 {
+	if !e.buf.pending() {
 		e.degraded.Store(false)
 	}
 	return true

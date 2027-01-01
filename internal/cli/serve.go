@@ -94,15 +94,18 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	// Work that is left after the last request, done within the shutdown
 	// timeout. Without audit there is none and no emitter exists.
 	var (
-		drains  []func(context.Context)
-		emitter audit.Emitter
+		drains      []func(context.Context)
+		emitter     audit.Emitter
+		auditStatus server.AuditStatus
 	)
+	metrics := server.NewMetrics()
 	if cfg.Audit.Enabled {
 		batches, err := newEmitter(cfg, logger)
 		if err != nil {
 			return err
 		}
-		emitter = batches
+		emitter, auditStatus = batches, batches
+		metrics.WatchAudit(batches)
 		drains = append(drains, func(ctx context.Context) {
 			if err := batches.Close(ctx); err != nil {
 				logger.Warn("audit flush incomplete")
@@ -130,7 +133,6 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	if err != nil {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
-	metrics := server.NewMetrics()
 	if err := server.RunAll(ctx, []server.Endpoint{
 		{Listener: proxyLn, Handler: server.New(logger, directory, trips, cfg.MaxRequestBytes, metrics, emitter)},
 		{Listener: adminLn, Handler: server.NewAdmin(logger, server.AdminOptions{
@@ -139,6 +141,7 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 			Pinger:       pinger,
 			RedisTimeout: cfg.RedisTimeout,
 			Metrics:      metrics,
+			Audit:        auditStatus,
 			Directory:    directory,
 		})},
 	}, logger, cfg.ShutdownTimeout, drains...); err != nil {

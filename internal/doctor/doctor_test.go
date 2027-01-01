@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -272,4 +273,71 @@ func TestRunSkipsTheTenantStoreWhenAuditIsOff(t *testing.T) {
 	results := doctor.Run(t.Context(), cfg, nil)
 	_, ok := byCheck(results)["tenant store"]
 	assert.False(t, ok)
+}
+
+// auditConfig returns a config with audit on and the given backend.
+func auditConfig(t *testing.T, backend string) config.Config {
+	t.Helper()
+	return config.Config{Audit: config.Audit{
+		Enabled:         true,
+		BackendURL:      config.URL{URL: mustURL(t, backend)},
+		BackendAPIToken: "tokensecret",
+		HostKey:         strings.Repeat("01", 32),
+		RegisterToken:   "registersecret",
+	}}
+}
+
+func TestRunChecksTheAuditBackend(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		code   int
+		status string
+		detail string
+	}{
+		"accepted":     {http.StatusNoContent, doctor.Pass, "heartbeat accepted in "},
+		"unauthorized": {http.StatusUnauthorized, doctor.Fail, "is reachable, but it did not accept the API token or the host key"},
+		"forbidden":    {http.StatusForbidden, doctor.Fail, "start proxie once"},
+		"broken":       {http.StatusBadGateway, doctor.Fail, "502"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			type request struct{ path, token string }
+			seen := make(chan request, 10)
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen <- request{r.URL.Path, r.Header.Get("X-Audit-Backend-Api-Token")}
+				w.WriteHeader(tc.code)
+			}))
+			t.Cleanup(backend.Close)
+
+			got := byCheck(doctor.Run(t.Context(), auditConfig(t, backend.URL), nil))["audit backend"]
+
+			assert.Equal(t, tc.status, got.Status)
+			assert.Contains(t, got.Detail, tc.detail)
+			if assert.Len(t, seen, 1, "doctor must not register the key") {
+				assert.Equal(t, request{"/v1/heartbeats", "tokensecret"}, <-seen)
+			}
+		})
+	}
+}
+
+func TestRunHidesAuditSecretsWhenTheBackendIsDown(t *testing.T) {
+	t.Parallel()
+	addr := closedAddr(t)
+	cfg := auditConfig(t, "http://user:backendsecret@"+addr+"/?key=querysecret")
+
+	got := byCheck(doctor.Run(t.Context(), cfg, nil))["audit backend"]
+
+	assert.Equal(t, doctor.Fail, got.Status)
+	assert.Contains(t, got.Detail, addr)
+	for _, secret := range []string{"backendsecret", "querysecret", "tokensecret", "registersecret", cfg.Audit.HostKey} {
+		assert.NotContains(t, got.Detail, secret)
+	}
+}
+
+func TestRunSkipsTheAuditBackendWhenAuditIsOff(t *testing.T) {
+	t.Parallel()
+	cfg := auditConfig(t, "http://"+closedAddr(t))
+	cfg.Audit.Enabled = false
+
+	assert.NotContains(t, byCheck(doctor.Run(t.Context(), cfg, nil)), "audit backend")
 }
