@@ -17,13 +17,15 @@ type Pinger interface {
 	Ping(context.Context) error
 }
 
-// auditPingTimeout bounds the check of the audit backend on /readyz. Together
-// with the Redis ping the answer stays below a second, after which many probes
-// give up and would take proxie out of the load balancer.
-const auditPingTimeout = 500 * time.Millisecond
+// auditPingWait is how long /readyz waits for a busy emitter before it reports
+// the last known audit state. The check itself then takes up to 500ms. With the
+// default Redis timeout the answer stays below a second, after which many
+// probes give up and would take proxie out of the load balancer.
+const auditPingWait = 250 * time.Millisecond
 
 // AuditStatus reports the state of the audit path. Detail returns what is known
-// already, Ping asks the backend. *audit.BatchEmitter implements it.
+// already, Ping asks the backend and waits for its turn until the context is
+// done. *audit.BatchEmitter implements it.
 type AuditStatus interface {
 	Detail() audit.Detail
 	Ping(context.Context) error
@@ -38,9 +40,9 @@ func healthz(c *gin.Context) {
 // replica out of the load balancer. Redis is pinged within timeout. The ping
 // error can repeat a Redis URL, so it is neither returned nor logged. A nil
 // Pinger means the cache is disabled and nothing is pinged. A nil AuditStatus
-// means audit is off. With audit on the backend is asked, within
-// auditPingTimeout. Audit is degraded when that fails, and also while events
-// cannot be delivered although the backend answers.
+// means audit is off. With audit on the backend is asked. Audit is degraded when
+// that fails, and also while events or gaps cannot be delivered although the
+// backend answers.
 func readyz(logger *slog.Logger, p Pinger, timeout time.Duration, a AuditStatus) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		status, redis, auditState := "ok", "disabled", audit.StatusDisabled
@@ -56,7 +58,7 @@ func readyz(logger *slog.Logger, p Pinger, timeout time.Duration, a AuditStatus)
 		}
 		if a != nil {
 			// A caller that hangs up must not look like a failing backend.
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), auditPingTimeout)
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), auditPingWait)
 			defer cancel()
 			err := a.Ping(ctx)
 			auditState = a.Detail().State

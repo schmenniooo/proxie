@@ -24,6 +24,8 @@ const (
 	// closeGrace is how long Close lets a running request finish before the
 	// final flush takes over.
 	closeGrace = 500 * time.Millisecond
+	// pingTimeout bounds the heartbeat that Ping asks for.
+	pingTimeout = 500 * time.Millisecond
 )
 
 // Batch is a signed group of producer events or of gaps. Sequence numbers
@@ -104,7 +106,7 @@ type BatchEmitter struct {
 	degraded atomic.Bool
 
 	wake  chan struct{}
-	pings chan ping
+	pings chan chan bool // Ping waits for the loop here, with a buffered answer
 	stop  chan struct{}
 	done  chan struct{}
 
@@ -114,13 +116,6 @@ type BatchEmitter struct {
 
 	closeMu  sync.Mutex
 	closeCtx context.Context
-}
-
-// ping is one call of Ping, waiting for the loop to send a heartbeat within ctx.
-// ok is buffered, so the loop never waits for the caller.
-type ping struct {
-	ctx context.Context
-	ok  chan bool
 }
 
 type tenantCounters struct {
@@ -191,7 +186,7 @@ func NewEmitter(opts Options) (*BatchEmitter, error) {
 		seq:     map[chain]uint64{},
 		tenants: map[string]*tenantCounters{},
 		wake:    make(chan struct{}, 1),
-		pings:   make(chan ping),
+		pings:   make(chan chan bool),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -315,21 +310,28 @@ func (e *BatchEmitter) Detail() Detail {
 // Ping asks the backend for an answer now: the loop sends it a heartbeat, so
 // nil means that the backend is reachable and accepts the API token and the
 // host key. Like any heartbeat it updates the status. It returns an error when
-// the heartbeat fails, ctx is done first or the emitter is closed. The loop
-// sends one request at a time, so Ping also waits for the one in flight.
+// the heartbeat fails or the emitter is closed.
+//
+// The loop sends one request at a time. ctx bounds only the wait for the loop,
+// and the heartbeat then gets its own pingTimeout. A loop that stays busy says
+// nothing about the backend, so Ping returns nil and Status has the last known
+// state. Before the first accepted heartbeat there is none, which is an error.
 func (e *BatchEmitter) Ping(ctx context.Context) error {
 	if e == nil {
 		return nil
 	}
-	p := ping{ctx: ctx, ok: make(chan bool, 1)}
+	ok := make(chan bool, 1)
 	select {
-	case e.pings <- p:
+	case e.pings <- ok:
 	case <-e.done:
 		return errPing
 	case <-ctx.Done():
-		return ctx.Err()
+		if e.lastHB.Load() == 0 {
+			return errPing
+		}
+		return nil
 	}
-	if !<-p.ok { // ctx bounds the heartbeat, so this does not wait longer
+	if !<-ok {
 		return errPing
 	}
 	return nil
@@ -465,8 +467,10 @@ func (e *BatchEmitter) loop() {
 			registerBackoff = nextBackoff(registerBackoff)
 		case <-beat.C:
 			e.sendHeartbeat(ctx)
-		case p := <-e.pings:
-			p.ok <- e.sendHeartbeat(p.ctx)
+		case ok := <-e.pings:
+			pingCtx, cancelPing := context.WithTimeout(ctx, pingTimeout)
+			ok <- e.sendHeartbeat(pingCtx)
+			cancelPing()
 		}
 		// The first registration failed, or the backend lost the key since.
 		if !e.registered && !registerPending {
@@ -631,7 +635,9 @@ func (e *BatchEmitter) sendFront(ctx context.Context, limit int) (int, error) {
 	e.mu.Unlock()
 	e.registered = true
 	e.sent.Add(uint64(len(events)))
-	e.degraded.Store(false)
+	if len(e.buf.snapshotGaps()) == 0 {
+		e.degraded.Store(false)
+	}
 	e.mu.Lock()
 	for _, ev := range events {
 		tc := e.tenantLocked(ev.TenantID)
@@ -650,8 +656,14 @@ func (e *BatchEmitter) sendFront(ctx context.Context, limit int) (int, error) {
 // alone. Rejected gaps are merged per agent and stay pending, and the others
 // are still tried. Any other failure ends the attempt. The error wraps
 // errRejected only when every unsent gap was rejected, so a retry cannot help.
+//
+// The emitter stays degraded until the backend took every gap, also when it
+// rejects one for good: the loss is then not on record there.
 func (e *BatchEmitter) sendGaps(ctx context.Context) error {
 	gaps := e.buf.takeGaps()
+	if len(gaps) == 0 {
+		return nil
+	}
 	var unsent, rejected []Gap
 	var failure error
 	size := maxGapsPerRequest
@@ -684,6 +696,9 @@ func (e *BatchEmitter) sendGaps(ctx context.Context) error {
 		gaps = gaps[1:]
 	}
 	e.buf.settleGaps(append(mergeByAgent(rejected), unsent...))
+	if failure == nil {
+		e.degraded.Store(false)
+	}
 	return failure
 }
 
@@ -776,7 +791,7 @@ func (e *BatchEmitter) sendHeartbeat(ctx context.Context) bool {
 	}
 	e.registered = true
 	e.lastHB.Store(e.now().UnixNano())
-	if e.buf.len() == 0 {
+	if !e.buf.pending() {
 		e.degraded.Store(false)
 	}
 	return true
