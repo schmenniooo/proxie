@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/schmenniooo/proxie/internal/audit"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/tenants"
@@ -25,17 +26,22 @@ type CallerResolver interface {
 // /v1/upstream and the provider prefixes are served by trips, which
 // answers from the cache or the resolved upstream. Request bodies above
 // maxRequestBytes are streamed through and not cached. metrics records
-// those requests; nil records nothing.
-func New(logger *slog.Logger, callers CallerResolver, trips RoundTripper, maxRequestBytes int64, metrics *Metrics) *gin.Engine {
-	return NewWithBuiltIns(logger, callers, trips, maxRequestBytes, metrics, nil)
+// those requests; nil records nothing. emitter receives one audit event per
+// authenticated request; nil means audit is off.
+func New(logger *slog.Logger, callers CallerResolver, trips RoundTripper, maxRequestBytes int64, metrics *Metrics, emitter audit.Emitter) *gin.Engine {
+	return NewWithBuiltIns(logger, callers, trips, maxRequestBytes, metrics, emitter, nil)
 }
 
 // NewWithBuiltIns is New with the built-in provider base URLs replaced. A
 // nil map uses the defaults. Tests point the prefixes at local servers.
-func NewWithBuiltIns(logger *slog.Logger, callers CallerResolver, trips RoundTripper, maxRequestBytes int64, metrics *Metrics, builtIns map[string]*url.URL) *gin.Engine {
+func NewWithBuiltIns(logger *slog.Logger, callers CallerResolver, trips RoundTripper, maxRequestBytes int64, metrics *Metrics, emitter audit.Emitter, builtIns map[string]*url.URL) *gin.Engine {
 	r := gin.New()
 	r.Use(accessLog(logger), recovery(logger), defaultCacheStatus(), requireProxieKey(callers))
-	registerRoutes(r, proxyHandler(logger, trips, maxRequestBytes, metrics, builtIns))
+	if emitter != nil {
+		// After the key check, so the tenant and agent are known.
+		r.Use(auditMiddleware(logger, emitter))
+	}
+	registerRoutes(r, proxyHandler(logger, trips, maxRequestBytes, metrics, emitter, builtIns))
 	return r
 }
 

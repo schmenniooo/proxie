@@ -111,7 +111,7 @@ func newStreamEngine(t *testing.T, upstream http.Handler, timeout, first, idle t
 		MaxEntryBytes: maxEntry,
 		KeyHeaders:    config.DefaultKeyHeaders,
 	})
-	return server.New(discard(), a, layer, defaultMaxRequestBytes, server.NewMetrics())
+	return server.New(discard(), a, layer, defaultMaxRequestBytes, server.NewMetrics(), nil)
 }
 
 // newServerWithURL returns the engine with tenant "acme" forwarding to
@@ -137,7 +137,7 @@ func newServerWithMetrics(t *testing.T, logger *slog.Logger, rawURL string, time
 		MaxEntryBytes: defaultMaxEntryBytes,
 		KeyHeaders:    config.DefaultKeyHeaders,
 	})
-	return server.New(logger, a, layer, maxRequestBytes, metrics)
+	return server.New(logger, a, layer, maxRequestBytes, metrics, nil)
 }
 
 // newPassThroughServer returns the engine with tenant "acme" forwarding to
@@ -152,7 +152,7 @@ func newPassThroughServer(t *testing.T, logger *slog.Logger, rawURL string, time
 	a, err := auth.New(map[string]config.Tenant{"acme": {Name: "acme", Keys: []string{testKey}, UpstreamURL: u}})
 	require.NoError(t, err)
 	fwd := proxy.New(proxy.Options{Timeout: timeout})
-	return server.New(logger, a, server.NewPassThrough(fwd), maxRequestBytes, metrics)
+	return server.New(logger, a, server.NewPassThrough(fwd), maxRequestBytes, metrics, nil)
 }
 
 // newServerWithBuiltIns returns the engine whose built-in provider prefixes
@@ -179,7 +179,7 @@ func newServerWithBuiltIns(t *testing.T, customURL string, builtIns map[string]s
 		MaxEntryBytes: defaultMaxEntryBytes,
 		KeyHeaders:    config.DefaultKeyHeaders,
 	})
-	return server.NewWithBuiltIns(discard(), a, layer, defaultMaxRequestBytes, server.NewMetrics(), parsed)
+	return server.NewWithBuiltIns(discard(), a, layer, defaultMaxRequestBytes, server.NewMetrics(), nil, parsed)
 }
 
 // newRequest returns a request that carries testKey.

@@ -10,6 +10,7 @@
 package audit
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -28,6 +29,11 @@ const (
 	// TypeHTTPRequest is the event type of one proxied HTTP request.
 	TypeHTTPRequest = "http_request"
 
+	// TypeUpstreamCall is the event type of a provider call whose response no
+	// request received, because every caller left before it finished. It
+	// records the tokens the call spent.
+	TypeUpstreamCall = "upstream_call"
+
 	// Limits in bytes of the strings a caller controls.
 	maxMethodLen = 32
 	maxPathLen   = 2048
@@ -36,12 +42,16 @@ const (
 
 // TokenUsage is the token volume of a response. Only the counts are
 // stored. Incomplete is set when the response ended before usage could
-// be read.
+// be read. Reported is false when the response carried no counts, so they are
+// unknown and not 0. Repeated is set when the request did not spend the tokens
+// itself, for example a cache hit: leave those out when adding up spend.
 type TokenUsage struct {
 	Input      int  `json:"input"`
 	Output     int  `json:"output"`
 	Total      int  `json:"total"`
 	Incomplete bool `json:"incomplete"`
+	Reported   bool `json:"reported"`
+	Repeated   bool `json:"repeated"`
 }
 
 // Meta is the whitelist of request metadata. Every field is set
@@ -76,6 +86,7 @@ type Event struct {
 // Fields is the whitelist input of NewEvent. Path may still carry a
 // query; NewEvent stores the path alone.
 type Fields struct {
+	Type       string
 	TenantID   string
 	AgentID    string
 	Time       time.Time
@@ -95,7 +106,7 @@ type Fields struct {
 
 // NewEvent builds an event from f. Each field is copied on its own.
 // A zero Time becomes the current UTC time. The event id is a lowercase
-// UUID. Source is always proxy. Method, path and model come from the caller and
+// UUID. Source is always proxy, and an empty Type is http_request. Method, path and model come from the caller and
 // are cut to a fixed length, because events wait in memory.
 func NewEvent(f Fields) Event {
 	ts := f.Time
@@ -107,7 +118,7 @@ func NewEvent(f Fields) Event {
 		TenantID: f.TenantID,
 		AgentID:  f.AgentID,
 		Source:   SourceProxy,
-		Type:     TypeHTTPRequest,
+		Type:     cmp.Or(f.Type, TypeHTTPRequest),
 		TSHost:   formatTS(ts),
 		Meta: Meta{
 			Method:     bounded(f.Method, maxMethodLen),
@@ -126,6 +137,8 @@ func NewEvent(f Fields) Event {
 				Output:     f.Tokens.Output,
 				Total:      f.Tokens.Total,
 				Incomplete: f.Tokens.Incomplete,
+				Reported:   f.Tokens.Reported,
+				Repeated:   f.Tokens.Repeated,
 			},
 		},
 	}
@@ -157,6 +170,8 @@ func (e Event) Marshal() ([]byte, error) {
 				Output:     e.Meta.Tokens.Output,
 				Total:      e.Meta.Tokens.Total,
 				Incomplete: e.Meta.Tokens.Incomplete,
+				Reported:   e.Meta.Tokens.Reported,
+				Repeated:   e.Meta.Tokens.Repeated,
 			},
 		},
 	}

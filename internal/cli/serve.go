@@ -93,14 +93,18 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 
 	// Work that is left after the last request, done within the shutdown
 	// timeout. Without audit there is none and no emitter exists.
-	var drains []func(context.Context)
+	var (
+		drains  []func(context.Context)
+		emitter audit.Emitter
+	)
 	if cfg.Audit.Enabled {
-		emitter, err := newEmitter(cfg, logger)
+		batches, err := newEmitter(cfg, logger)
 		if err != nil {
 			return err
 		}
+		emitter = batches
 		drains = append(drains, func(ctx context.Context) {
-			if err := emitter.Close(ctx); err != nil {
+			if err := batches.Close(ctx); err != nil {
 				logger.Warn("audit flush incomplete")
 			}
 		})
@@ -128,7 +132,7 @@ func (ServeCmd) Run(ctx context.Context, cfg *config.Config, stdout io.Writer) e
 	}
 	metrics := server.NewMetrics()
 	if err := server.RunAll(ctx, []server.Endpoint{
-		{Listener: proxyLn, Handler: server.New(logger, directory, trips, cfg.MaxRequestBytes, metrics)},
+		{Listener: proxyLn, Handler: server.New(logger, directory, trips, cfg.MaxRequestBytes, metrics, emitter)},
 		{Listener: adminLn, Handler: server.NewAdmin(logger, server.AdminOptions{
 			Config:       cfg,
 			Token:        adminToken,

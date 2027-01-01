@@ -10,7 +10,6 @@ import (
 	"mime"
 	"net/http"
 	"sync"
-	"sync/atomic"
 
 	"github.com/schmenniooo/proxie/internal/config"
 )
@@ -21,8 +20,6 @@ type sharedResponse struct {
 	status int
 	header http.Header
 	body   []byte
-	// owned is set by the first waiter that receives the response.
-	owned atomic.Bool
 }
 
 func (s *sharedResponse) replay() *http.Response {
@@ -46,6 +43,77 @@ func (s *sharedResponse) replay() *http.Response {
 	}
 }
 
+// flight is one upstream call and the callers waiting for it. Every caller
+// ends its wait with take or leave.
+type flight struct {
+	// done is closed when the call ended. val and err are set before that.
+	done chan struct{}
+	val  any
+	err  error
+	// abandoned receives val when the call succeeded and nobody took it.
+	abandoned func(val any)
+
+	// Layer.mu guards the fields below.
+	waiting int
+	ended   bool
+	taken   bool
+}
+
+// join adds the caller to the running flight of key, or starts one with call.
+func (l *Layer) join(key string, call func() (any, error), abandoned func(val any)) *flight {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if f, ok := l.flights[key]; ok {
+		f.waiting++
+		return f
+	}
+	f := &flight{done: make(chan struct{}), abandoned: abandoned, waiting: 1}
+	l.flights[key] = f
+	go func() {
+		val, err := call()
+		l.mu.Lock()
+		f.val, f.err, f.ended = val, err, true
+		delete(l.flights, key)
+		unwanted := f.unwanted()
+		l.mu.Unlock()
+		close(f.done)
+		if unwanted {
+			f.abandoned(val)
+		}
+	}()
+	return f
+}
+
+// take ends the wait of a caller that receives the result of f. It reports
+// whether the caller is the first one, who counts the cost of the call.
+func (l *Layer) take(f *flight) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	first := !f.taken
+	f.taken = true
+	f.waiting--
+	return first
+}
+
+// leave ends the wait of a caller that is gone.
+func (l *Layer) leave(f *flight) {
+	l.mu.Lock()
+	f.waiting--
+	unwanted := f.unwanted()
+	l.mu.Unlock()
+	if unwanted {
+		f.abandoned(f.val)
+	}
+}
+
+// unwanted reports whether f succeeded and every caller left without its
+// result. Nobody can join a flight that ended, so this becomes true at most
+// once: when the call ends, or when the last caller leaves after that. The
+// caller holds Layer.mu.
+func (f *flight) unwanted() bool {
+	return f.ended && f.err == nil && f.waiting == 0 && !f.taken
+}
+
 // coalesce runs one upstream call for key and shares it with every caller
 // that arrives while it is in flight. The call outlives the caller who
 // started it, so that caller can leave without stopping the call or failing
@@ -58,31 +126,49 @@ func (l *Layer) coalesce(ctx context.Context, tenant config.Tenant, r *http.Requ
 	// Snapshot the request before waiting. The caller may return, and the
 	// server may finish with r, while this call is still reading.
 	req := requestForFlight(ctx, r, body)
-	ch := l.flights.DoChan(key, func() (any, error) {
+	f := l.join(key, func() (any, error) {
 		return l.share(tenant, req, key)
-	})
+	}, func(val any) { abandon(req.Context(), val) })
 	select {
 	case <-ctx.Done():
+		l.leave(f)
 		return Outcome{Status: Miss}, context.Cause(ctx)
-	case res := <-ch:
-		if err := ctx.Err(); err != nil {
-			return Outcome{Status: Miss}, err
+	case <-f.done:
+	}
+	if err := ctx.Err(); err != nil {
+		l.leave(f)
+		return Outcome{Status: Miss}, err
+	}
+	// The first waiter still here owns the upstream call, so its cost is
+	// counted once. That need not be the caller who started it.
+	first := l.take(f)
+	if f.err != nil {
+		return Outcome{Status: Miss}, f.err
+	}
+	if handoff, ok := f.val.(*streamHandoff); ok {
+		return l.finishStream(ctx, tenant, r, key, handoff)
+	}
+	shared, ok := f.val.(*sharedResponse)
+	if !ok {
+		return Outcome{Status: Miss}, errors.New("coalesced upstream result is missing")
+	}
+	// The caller writes this response and closes its body.
+	return Outcome{Response: shared.replay(), Status: Miss, Shared: !first, Body: shared.body}, nil //nolint:bodyclose // caller closes
+}
+
+// abandon deals with a result that no caller took. A live stream is closed,
+// which stops the provider; its token counts stay unknown. Any other response
+// goes to the function that the starter of the call set with OnAbandoned.
+func abandon(ctx context.Context, val any) {
+	switch v := val.(type) {
+	case *streamHandoff:
+		if resp, ok := v.take(); ok {
+			_ = resp.Body.Close()
 		}
-		if res.Err != nil {
-			return Outcome{Status: Miss}, res.Err
+	case *sharedResponse:
+		if fn, ok := ctx.Value(abandonedKey{}).(func(*http.Response)); ok {
+			fn(v.replay()) //nolint:bodyclose // in memory, nothing to release
 		}
-		if handoff, ok := res.Val.(*streamHandoff); ok {
-			return l.finishStream(ctx, tenant, r, key, handoff)
-		}
-		shared, ok := res.Val.(*sharedResponse)
-		if !ok {
-			return Outcome{Status: Miss}, errors.New("coalesced upstream result is missing")
-		}
-		// The first waiter still here owns the upstream call, so its cost is
-		// counted once. That need not be the caller who started it.
-		taken := shared.owned.Swap(true)
-		// The caller writes this response and closes its body.
-		return Outcome{Response: shared.replay(), Status: Miss, Shared: taken}, nil //nolint:bodyclose // caller closes
 	}
 }
 
@@ -90,9 +176,6 @@ func (l *Layer) coalesce(ctx context.Context, tenant config.Tenant, r *http.Requ
 // make their own upstream call: a stream is not a result that can be copied
 // out to every waiter.
 func (l *Layer) finishStream(ctx context.Context, tenant config.Tenant, r *http.Request, key string, handoff *streamHandoff) (Outcome, error) {
-	if err := ctx.Err(); err != nil {
-		return Outcome{Status: Miss}, err
-	}
 	resp, ok := handoff.take() //nolint:bodyclose // caller closes the taken body
 	if ok {
 		l.capture(ctx, tenant, r, key, resp)
@@ -211,4 +294,17 @@ func streamingRequest(body []byte) bool {
 	}
 	on, ok := v.Stream.(bool)
 	return ok && on
+}
+
+// abandonedKey is the context key of the function set by OnAbandoned.
+type abandonedKey struct{}
+
+// OnAbandoned returns a context for RoundTrip that makes fn receive the
+// upstream response of a shared call when every caller left before taking it.
+// The call was still made and billed, but no request can report it. Only the
+// fn of the caller who started the call runs, at most once and possibly after
+// that caller's RoundTrip returned, so fn must not use the request. It must
+// not block.
+func OnAbandoned(ctx context.Context, fn func(*http.Response)) context.Context {
+	return context.WithValue(ctx, abandonedKey{}, fn)
 }

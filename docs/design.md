@@ -212,6 +212,29 @@ When `PROXIE_AUDIT_ENABLED` is true, startup requires
 invalid value together. The backend API token is environment only and is never
 logged.
 
+### Audit events
+
+With audit on, every authenticated request produces exactly one `http_request`
+event, also when it fails, the caller leaves or the connection is cut mid-way.
+The middleware runs after the key check and emits in a `defer`.
+
+- A request without a valid key (`401`), or one whose key could not be checked
+  (`503`), has no tenant and produces no event. The access log still has it.
+  An unknown path with a valid key is recorded as `404`.
+- `status`, `bytes` and `cache` are what the caller got. A caller who left
+  before the response, also during the upload, is recorded as `408`.
+- `error_class` is empty, `timeout`, `canceled` (the caller left),
+  `invalid_request` or `upstream_unreachable` (also a response that broke
+  mid-way). An error status sent by the provider is not an error class.
+- `tokens` holds `input`, `output`, `total`, `incomplete`, `reported` and
+  `repeated`, see [Token counts](#token-counts). Spent tokens are the sum over
+  all events, of both types, whose `repeated` is false.
+- When every caller leaves a shared call before it finishes, the provider still
+  answers and bills it. That spend is recorded in an extra event of type
+  `upstream_call`, attributed to the caller who started the call. The requests
+  themselves keep one `http_request` event each, with unknown counts.
+- Audit fails open: an error in it is logged and never changes a response.
+
 ### Sending audit events
 
 `internal/audit` queues events in a ring buffer and sends them to the audit
@@ -307,13 +330,13 @@ never share an entry.
 
 ## Concurrency
 
-- Request coalescing (singleflight) for non-streaming requests: concurrent
+- Request coalescing for non-streaming requests: concurrent
   identical requests on a cold cache trigger one upstream call, the others wait
   and share the result.
 - The upstream call is independent of any single caller's connection, so the
   first caller leaving does not fail the waiting callers. The flight reads the
   response itself, so the result is cached even when no caller is left to
-  read it.
+  read it. An event stream that no caller is left to take is closed.
 - If the shared call fails, all waiting callers get that error. There is no
   automatic retry.
 - Streaming requests are not coalesced. A request whose JSON body has a
@@ -357,14 +380,18 @@ most the usage object itself (64 KiB) is held while it is parsed.
 - `Incomplete` is true when the body was not read to a clean end: the caller
   left, the upstream broke, or no response arrived. It is also true when an
   Anthropic stream ends without its final counts, for example after an error
-  event.
+  event. A shared response is counted from proxie's own copy, so its counts are
+  complete also when the caller leaves while receiving it.
 - `Repeated` is true when the request did not spend the tokens itself: a cache
   hit, a shared response that another waiting caller already received, or a
   method other than POST, which reads a stored result such as a finished
   batch. Leave these out when adding up spent tokens.
-- Known limitation: spend is missing when no request receives the counts. That
-  is the case when every caller leaves a shared call before it finishes, and
-  for background or batch jobs, whose counts only appear in later GETs.
+- When every caller leaves a shared call before it finishes, no request
+  receives its counts. With audit on they are recorded in an
+  [event of their own](#audit-events).
+- Known limitation: spend is missing for background or batch jobs, whose counts
+  only appear in later GETs, for streams that are cut off, and for a shared call
+  that proxie abandons by shutting down.
 
 The handler leaves the result on the Gin context (`server.UsageFrom`).
 

@@ -14,7 +14,6 @@ import (
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/keygen"
 	"github.com/schmenniooo/proxie/internal/proxy"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -58,7 +57,7 @@ type LayerOptions struct {
 // forwarded.
 //
 // A Layer must not be copied after it is first used: flights holds the
-// in-process singleflight group.
+// calls that are running in this process.
 type Layer struct {
 	cache         Cache
 	fwd           Forwarder
@@ -67,17 +66,21 @@ type Layer struct {
 	keyHeaders    []string
 	ignoreFields  []string
 	logger        *slog.Logger
-	flights       singleflight.Group
+	mu            sync.Mutex
+	flights       map[string]*flight
 }
 
 // Outcome is one trip through the Layer. Response is nil when the error is
 // not. Status is set in both cases, so a caller that turns the error into
 // its own response can still label it. Shared is set when another caller
 // already received this upstream response, so its cost is not counted twice.
+// Body is the whole response body when the call was shared, else nil. It has
+// the token counts also when the caller leaves while receiving Response.
 type Outcome struct {
 	Response *http.Response
 	Status   string
 	Shared   bool
+	Body     []byte
 }
 
 // NewLayer returns a Layer. A nil logger uses slog.Default.
@@ -93,6 +96,7 @@ func NewLayer(logger *slog.Logger, c Cache, fwd Forwarder, opts LayerOptions) *L
 		keyHeaders:    opts.KeyHeaders,
 		ignoreFields:  opts.IgnoreFields,
 		logger:        logger,
+		flights:       map[string]*flight{},
 	}
 }
 
