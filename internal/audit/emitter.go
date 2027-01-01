@@ -103,9 +103,10 @@ type BatchEmitter struct {
 	lastHB   atomic.Int64
 	degraded atomic.Bool
 
-	wake chan struct{}
-	stop chan struct{}
-	done chan struct{}
+	wake  chan struct{}
+	pings chan ping
+	stop  chan struct{}
+	done  chan struct{}
 
 	// registered is set once the backend is known to have the host key.
 	// Only the loop goroutine uses it.
@@ -113,6 +114,13 @@ type BatchEmitter struct {
 
 	closeMu  sync.Mutex
 	closeCtx context.Context
+}
+
+// ping is one call of Ping, waiting for the loop to send a heartbeat within ctx.
+// ok is buffered, so the loop never waits for the caller.
+type ping struct {
+	ctx context.Context
+	ok  chan bool
 }
 
 type tenantCounters struct {
@@ -124,6 +132,9 @@ type tenantCounters struct {
 
 // errUnsent is returned by Close when events or gaps could not be delivered.
 var errUnsent = errors.New("audit: events or gaps left unsent")
+
+// errPing is returned by Ping when the backend did not accept a heartbeat.
+var errPing = errors.New("audit: backend check failed")
 
 // Compile-time check that *BatchEmitter implements Emitter.
 var _ Emitter = (*BatchEmitter)(nil)
@@ -180,6 +191,7 @@ func NewEmitter(opts Options) (*BatchEmitter, error) {
 		seq:     map[chain]uint64{},
 		tenants: map[string]*tenantCounters{},
 		wake:    make(chan struct{}, 1),
+		pings:   make(chan ping),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -300,6 +312,29 @@ func (e *BatchEmitter) Detail() Detail {
 	}
 }
 
+// Ping asks the backend for an answer now: the loop sends it a heartbeat, so
+// nil means that the backend is reachable and accepts the API token and the
+// host key. Like any heartbeat it updates the status. It returns an error when
+// the heartbeat fails, ctx is done first or the emitter is closed. The loop
+// sends one request at a time, so Ping also waits for the one in flight.
+func (e *BatchEmitter) Ping(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	p := ping{ctx: ctx, ok: make(chan bool, 1)}
+	select {
+	case e.pings <- p:
+	case <-e.done:
+		return errPing
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if !<-p.ok { // ctx bounds the heartbeat, so this does not wait longer
+		return errPing
+	}
+	return nil
+}
+
 // Close stops accepting events and lets the loop send what is pending. It
 // returns nil once everything was sent, the error of ctx when time ran out
 // first, or errUnsent when the backend refused the rest. What is unsent then is
@@ -342,9 +377,9 @@ func (e *BatchEmitter) shutdownContext() context.Context {
 }
 
 // loop is the only goroutine that talks to the backend. It registers the host
-// key, then reacts to five signals until Close: a full batch is waiting
+// key, then reacts to six signals until Close: a full batch is waiting
 // (wake), the flush interval passed, registration is due for a retry, a
-// heartbeat is due, or the emitter stops. On stop it flushes what is pending
+// heartbeat is due, Ping asks for one, or the emitter stops. On stop it flushes what is pending
 // and sends a last heartbeat.
 func (e *BatchEmitter) loop() {
 	defer close(e.done)
@@ -430,6 +465,8 @@ func (e *BatchEmitter) loop() {
 			registerBackoff = nextBackoff(registerBackoff)
 		case <-beat.C:
 			e.sendHeartbeat(ctx)
+		case p := <-e.pings:
+			p.ok <- e.sendHeartbeat(p.ctx)
 		}
 		// The first registration failed, or the backend lost the key since.
 		if !e.registered && !registerPending {

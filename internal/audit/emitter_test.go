@@ -478,3 +478,45 @@ func mustHash(t *testing.T, list any) string {
 	require.NoError(t, err)
 	return h
 }
+
+func TestPingAsksTheBackendWithASignedHeartbeat(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 16, 8) // one heartbeat an hour
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	waitForStart(t, backend)
+
+	require.NoError(t, em.Ping(t.Context()))
+	_, beats := backend.snapshot()
+	assert.Len(t, beats, 2)
+
+	backend.setFail(true)
+	require.Error(t, em.Ping(t.Context()))
+	assert.Equal(t, audit.StatusDegraded, em.Status().State)
+
+	backend.setFail(false)
+	require.NoError(t, em.Ping(t.Context()))
+	assert.Equal(t, audit.StatusUp, em.Status().State)
+}
+
+func TestPingEndsWithItsContextWhenTheBackendHangs(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 16, 8)
+	t.Cleanup(func() { _ = em.Close(t.Context()) })
+	waitForStart(t, backend)
+	backend.block()
+	t.Cleanup(backend.release)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	require.Error(t, em.Ping(ctx))
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+func TestPingAfterCloseFails(t *testing.T) {
+	backend := newFakeBackend(t)
+	em := startEmitter(t, backend, 16, 8)
+	require.NoError(t, em.Close(t.Context()))
+
+	assert.Error(t, em.Ping(t.Context()))
+}

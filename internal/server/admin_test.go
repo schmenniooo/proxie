@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/schmenniooo/proxie/internal/audit"
 	"github.com/schmenniooo/proxie/internal/auth"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
@@ -40,6 +41,8 @@ func adminConfig(t *testing.T) *config.Config {
 	upstream := mustParseURL(t, "https://user:upstreamsecret@api.example.com/v1?key=querysecret")
 	zeta := mustParseURL(t, "http://10.0.0.5:8000")
 	redisURL := mustParseURL(t, "redis://user:urlsecret@cache:6379/0")
+	backendURL := mustParseURL(t, "https://user:backendsecret@audit.example.com/?key=querysecret")
+	storeURL := mustParseURL(t, "postgres://user:storesecret@db:5432/proxie")
 	return &config.Config{
 		RedisURL:               config.URL{URL: redisURL},
 		RedisPassword:          "envsecret",
@@ -56,7 +59,15 @@ func adminConfig(t *testing.T) *config.Config {
 		StreamIdleTimeout:      time.Second,
 		RedisTimeout:           200 * time.Millisecond,
 		ShutdownTimeout:        time.Second,
-		Log:                    config.Log{Level: slog.LevelInfo, Format: "json"},
+		TenantStoreURL:         config.URL{URL: storeURL},
+		Audit: config.Audit{
+			Enabled:         true,
+			BackendURL:      config.URL{URL: backendURL},
+			BackendAPIToken: "tokensecret",
+			HostKey:         "hostkeysecret",
+			RegisterToken:   "registersecret",
+		},
+		Log: config.Log{Level: slog.LevelInfo, Format: "json"},
 		Tenants: map[string]config.Tenant{
 			"zeta": {Name: "zeta", Keys: []string{"zetasecret"}, UpstreamURL: zeta},
 			"acme": {Name: "acme", Keys: []string{"keysecret1", "keysecret2"}, UpstreamURL: upstream},
@@ -123,7 +134,7 @@ func TestReadyzReportsRedisUp(t *testing.T) {
 	w := adminGet(t, newAdmin(t, logger, nil, nil, 0), "/readyz")
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.JSONEq(t, `{"status":"ok","redis":"up"}`, w.Body.String())
+	assert.JSONEq(t, `{"status":"ok","redis":"up","audit":"disabled"}`, w.Body.String())
 	assert.NotContains(t, buf.String(), "redis unreachable")
 }
 
@@ -142,7 +153,7 @@ func TestReadyzReportsRedisDisabledWhenPingerIsNil(t *testing.T) {
 	w := adminGet(t, engine, "/readyz")
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.JSONEq(t, `{"status":"ok","redis":"disabled"}`, w.Body.String())
+	assert.JSONEq(t, `{"status":"ok","redis":"disabled","audit":"disabled"}`, w.Body.String())
 	assert.NotContains(t, buf.String(), "redis unreachable")
 }
 
@@ -153,10 +164,101 @@ func TestReadyzDegradedWhenRedisIsDown(t *testing.T) {
 	}), 0), "/readyz?key=querysecret")
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.JSONEq(t, `{"status":"degraded","redis":"down"}`, w.Body.String())
+	assert.JSONEq(t, `{"status":"degraded","redis":"down","audit":"disabled"}`, w.Body.String())
 	assert.Contains(t, buf.String(), "redis unreachable")
 	assert.NotContains(t, w.Body.String()+buf.String(), "supersecret")
 	assert.NotContains(t, w.Body.String()+buf.String(), "querysecret")
+}
+
+// auditDetail is an emitter with a fixed status.
+type auditDetail audit.Detail
+
+func (d auditDetail) Detail() audit.Detail       { return audit.Detail(d) }
+func (d auditDetail) Ping(context.Context) error { return nil }
+
+// auditPing is an emitter that is up, with a backend check of its own.
+type auditPing func(context.Context) error
+
+func (f auditPing) Ping(ctx context.Context) error { return f(ctx) }
+func (f auditPing) Detail() audit.Detail {
+	return audit.Detail{StatusSnapshot: audit.StatusSnapshot{State: audit.StatusUp}}
+}
+
+// newAuditAdmin returns the admin engine with audit on and the cache off.
+func newAuditAdmin(t *testing.T, metrics *server.Metrics, status server.AuditStatus) *gin.Engine {
+	t.Helper()
+	cfg := adminConfig(t)
+	token, err := auth.NewAdminToken(cfg.AdminAPIToken)
+	require.NoError(t, err)
+	return server.NewAdmin(discard(), server.AdminOptions{Config: cfg, Token: token, Metrics: metrics, Audit: status})
+}
+
+func TestReadyzReportsAuditAndStaysReady(t *testing.T) {
+	for state, want := range map[string]string{
+		audit.StatusUp:       `{"status":"ok","redis":"disabled","audit":"up"}`,
+		audit.StatusDegraded: `{"status":"degraded","redis":"disabled","audit":"degraded"}`,
+	} {
+		t.Run(state, func(t *testing.T) {
+			status := auditDetail{StatusSnapshot: audit.StatusSnapshot{State: state}}
+			w := adminGet(t, newAuditAdmin(t, server.NewMetrics(), status), "/readyz")
+
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.JSONEq(t, want, w.Body.String())
+		})
+	}
+}
+
+func TestReadyzDegradedWhenTheAuditBackendCheckFails(t *testing.T) {
+	logger, buf := bufferLogger()
+	cfg := adminConfig(t)
+	token, err := auth.NewAdminToken(cfg.AdminAPIToken)
+	require.NoError(t, err)
+	engine := server.NewAdmin(logger, server.AdminOptions{
+		Config: cfg, Token: token, Metrics: server.NewMetrics(),
+		Audit: auditPing(func(context.Context) error {
+			return errors.New("post https://user:backendsecret@audit.example.com: refused")
+		}),
+	})
+
+	w := adminGet(t, engine, "/readyz")
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, `{"status":"degraded","redis":"disabled","audit":"degraded"}`, w.Body.String())
+	assert.Contains(t, buf.String(), "audit backend check failed")
+	assert.NotContains(t, w.Body.String()+buf.String(), "backendsecret")
+}
+
+func TestReadyzBoundsTheAuditBackendCheck(t *testing.T) {
+	hangs := auditPing(func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok {
+			return errors.New("no deadline")
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	start := time.Now()
+	w := adminGet(t, newAuditAdmin(t, server.NewMetrics(), hangs), "/readyz")
+
+	assert.Contains(t, w.Body.String(), `"audit":"degraded"`)
+	elapsed := time.Since(start)
+	assert.Greater(t, elapsed, 100*time.Millisecond, "a slow backend still gets time to answer")
+	assert.Less(t, elapsed, time.Second, "probes commonly give up after a second")
+}
+
+func TestReadyzCheckSurvivesACallerThatLeaves(t *testing.T) {
+	state := errors.New("not called")
+	status := auditPing(func(ctx context.Context) error {
+		state = ctx.Err()
+		return state
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/readyz", nil)
+	req.Header.Set(auth.AdminHeader, adminToken)
+
+	newAuditAdmin(t, server.NewMetrics(), status).ServeHTTP(httptest.NewRecorder(), req)
+
+	assert.NoError(t, state, "a probe that hangs up says nothing about the backend")
 }
 
 func TestReadyzBoundsThePing(t *testing.T) {
@@ -175,7 +277,7 @@ func TestReadyzBoundsThePing(t *testing.T) {
 	w := adminGet(t, newAdmin(t, nil, nil, ping, timeout), "/readyz")
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.JSONEq(t, `{"status":"degraded","redis":"down"}`, w.Body.String())
+	assert.JSONEq(t, `{"status":"degraded","redis":"down","audit":"disabled"}`, w.Body.String())
 	assert.Less(t, time.Since(start), time.Second)
 	assert.Greater(t, remaining, time.Duration(0))
 	assert.LessOrEqual(t, remaining, timeout)
@@ -324,12 +426,14 @@ func TestTenantsListsCountsAndRedactedUpstreams(t *testing.T) {
 }
 
 func TestAdminConfigAndTenantsHideSecrets(t *testing.T) {
-	engine := newAdmin(t, nil, nil, nil, 0)
+	metrics := server.NewMetrics()
+	metrics.WatchAudit(auditDetail{StatusSnapshot: audit.StatusSnapshot{State: audit.StatusUp}})
+	engine := newAdmin(t, nil, metrics, nil, 0)
 	sum := sha256.Sum256([]byte("keysecret1"))
 	hash := hex.EncodeToString(sum[:])
 	for _, path := range []string{"/config", "/tenants", "/healthz", "/readyz", "/metrics"} {
 		body := adminGet(t, engine, path+"?key=querysecret").Body.String()
-		for _, secret := range []string{"keysecret1", "keysecret2", "zetasecret", "upstreamsecret", "querysecret", "urlsecret", "envsecret", adminToken, hash} {
+		for _, secret := range []string{"keysecret1", "keysecret2", "zetasecret", "upstreamsecret", "querysecret", "urlsecret", "envsecret", "backendsecret", "storesecret", "tokensecret", "hostkeysecret", "registersecret", adminToken, hash} {
 			assert.NotContains(t, body, secret, path)
 		}
 	}

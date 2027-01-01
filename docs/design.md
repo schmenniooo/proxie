@@ -273,7 +273,8 @@ backend in signed batches. `Emit` never blocks a request.
   way and counts as sent. Redirects are not followed. They and `401`, `403` and
   `404` are retried, because an operator can correct them.
 - Method, path and model are cut to 32, 2048 and 256 bytes.
-- A signed heartbeat goes out every `PROXIE_AUDIT_HEARTBEAT_INTERVAL`.
+- A signed heartbeat goes out every `PROXIE_AUDIT_HEARTBEAT_INTERVAL`, and one
+  more for every `GET /readyz`.
 
 ## Cache key
 
@@ -527,13 +528,31 @@ process at once. One listener dying stops the other as well.
 | Endpoint | Response |
 | --- | --- |
 | `GET /healthz` | Liveness. `200` `{"status":"ok"}` while the process serves requests. No dependency checks, so a Redis outage does not fail the probe and restart proxie. |
-| `GET /readyz` | Readiness. When the cache is disabled, `200` `{"status":"ok","redis":"disabled"}` and Redis is not pinged. When it is enabled, pings Redis within `PROXIE_REDIS_TIMEOUT`. `200` `{"status":"ok","redis":"up"}` when Redis answers, and `200` `{"status":"degraded","redis":"down"}` when it does not. proxie fails open, so a Redis outage must not take every replica out of the load balancer. A failed ping is logged as a warning without the error text, which can repeat the Redis URL. |
-| `GET /metrics` | Prometheus text, scrapable by Grafana or CloudWatch. Counters `proxie_cache_hits_total`, `proxie_cache_misses_total`, `proxie_cache_bypasses_total` and `proxie_errors_total`, plus histogram `proxie_request_duration_seconds`, each with a `tenant` label. When the cache is disabled, every proxied request counts as a bypass. `proxie_errors_total` counts requests proxie failed itself (it could not read, forward or write the response), not an upstream HTTP status that was forwarded. Go runtime and process metrics are on the same scrape. Many tenants inflate the `tenant` label. |
+| `GET /readyz` | Readiness. Always `200`, for example `{"status":"ok","redis":"up","audit":"disabled"}`. `status` is `degraded` when `redis` is `down` or `audit` is `degraded`, else `ok`. `redis` is `up`, `down`, or `disabled` when the cache is off; only with the cache on is Redis pinged, within `PROXIE_REDIS_TIMEOUT`. `audit` is `disabled` when audit is off. Otherwise proxie sends the audit backend a signed heartbeat and waits up to 500ms: `up` means the backend is reachable and accepts the API token and the host key, `degraded` that it did not accept the heartbeat in time, or that events still cannot be delivered. proxie fails open, so an outage of Redis or of the audit backend must not take every replica out of the load balancer. A failed check is logged as a warning without the error text, which can repeat the Redis or backend URL. |
+| `GET /metrics` | Prometheus text, scrapable by Grafana or CloudWatch. Counters `proxie_cache_hits_total`, `proxie_cache_misses_total`, `proxie_cache_bypasses_total` and `proxie_errors_total`, plus histogram `proxie_request_duration_seconds`, each with a `tenant` label. When the cache is disabled, every proxied request counts as a bypass. `proxie_errors_total` counts requests proxie failed itself (it could not read, forward or write the response), not an upstream HTTP status that was forwarded. With audit on also the series in [Audit metrics](#audit-metrics). Go runtime and process metrics are on the same scrape. Many tenants inflate the `tenant` label. |
 | `GET /config` | The resolved config as JSON, secrets masked. The same document as `proxie config --json` (`Config.WriteMaskedJSON`, built from `Config.LogValue`). |
 | `GET /tenants` | One object per caller, sorted by name: `name`, `keys` (the count) and `upstream_url` (password and query removed via `config.RedactURL`). Audit off lists env tenants. Audit on lists current store callers (`name` is `caller_app_id`). Never the keys or their hashes. |
 
 Admin write endpoints (tenant create/rotate/revoke, cache purge, config
 reload, log level) are out of scope. Tenant writes belong to Ephor.
+
+### Audit metrics
+
+Present only when audit is on, and read from the emitter at scrape time.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `proxie_audit_queue_length{tenant}` | gauge | Events waiting to be sent |
+| `proxie_audit_events_sent_total{tenant}` | counter | Events the backend accepted |
+| `proxie_audit_events_dropped_total{tenant}` | counter | Events lost because the queue was full or the backend rejected them |
+| `proxie_audit_errors_total` | counter | Failed attempts to reach the backend, including retries |
+| `proxie_audit_last_heartbeat_timestamp_seconds` | gauge | Unix time of the last accepted heartbeat, `0` if there was none |
+
+`tenant` is the `tenant_id`; its series appear with its first event. Errors and
+heartbeats have no `tenant` label: one request can carry events of several
+tenants, and a heartbeat is about the whole process. An alert on
+`time() - proxie_audit_last_heartbeat_timestamp_seconds` also fires when the
+backend was never reached.
 
 ## Package layout
 

@@ -59,6 +59,8 @@ type AdminOptions struct {
 	RedisTimeout time.Duration
 	// Metrics is the Prometheus registry shared with the proxy.
 	Metrics *Metrics
+	// Audit is the emitter whose state /readyz reports. Nil means audit is off.
+	Audit AuditStatus
 	// Directory is the live tenant set. Nil builds one from Config.Tenants
 	// with no persistent store, so existing read-only admin tests keep working.
 	Directory *tenants.Directory

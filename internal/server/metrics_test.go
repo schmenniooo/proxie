@@ -8,8 +8,11 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/schmenniooo/proxie/internal/audit"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/server"
 	"github.com/stretchr/testify/assert"
@@ -126,4 +129,98 @@ func TestMetricsCountDisabledCacheAsBypass(t *testing.T) {
 	assertMetricAbsent(t, body, "proxie_cache_hits_total")
 	assertMetricAbsent(t, body, "proxie_cache_misses_total")
 	assert.InDelta(t, 2, metricValue(t, body, `proxie_request_duration_seconds_count{tenant="acme"}`), 0)
+}
+
+func TestMetricsReportAuditPerTenant(t *testing.T) {
+	metrics := server.NewMetrics()
+	metrics.WatchAudit(auditDetail{
+		StatusSnapshot: audit.StatusSnapshot{Errors: 4, LastHeartbeat: time.Unix(1_800_000_000, 500_000_000)},
+		Tenants: map[string]audit.TenantStatus{
+			"org-1": {QueueLen: 3, Sent: 7, Dropped: 2},
+			"org-2": {Sent: 1},
+		},
+	})
+
+	body := scrape(t, metrics)
+
+	for sample, want := range map[string]float64{
+		`proxie_audit_queue_length{tenant="org-1"}`:         3,
+		`proxie_audit_queue_length{tenant="org-2"}`:         0,
+		`proxie_audit_events_sent_total{tenant="org-1"}`:    7,
+		`proxie_audit_events_sent_total{tenant="org-2"}`:    1,
+		`proxie_audit_events_dropped_total{tenant="org-1"}`: 2,
+		`proxie_audit_events_dropped_total{tenant="org-2"}`: 0,
+		`proxie_audit_errors_total`:                         4,
+		`proxie_audit_last_heartbeat_timestamp_seconds`:     1_800_000_000.5,
+	} {
+		assert.InDelta(t, want, metricValue(t, body, sample), 0, sample)
+	}
+}
+
+func TestMetricsReportMissingHeartbeatAsZero(t *testing.T) {
+	metrics := server.NewMetrics()
+	metrics.WatchAudit(auditDetail{})
+
+	assert.Zero(t, metricValue(t, scrape(t, metrics), "proxie_audit_last_heartbeat_timestamp_seconds"))
+}
+
+func TestMetricsOmitAuditWhenItIsOff(t *testing.T) {
+	assertMetricAbsent(t, scrape(t, server.NewMetrics()), "proxie_audit_")
+}
+
+func TestAdminShowsAuditBackendOutageAndRecovery(t *testing.T) {
+	var down atomic.Bool
+	down.Store(true)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if down.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(backend.Close)
+	priv, err := audit.LoadHostKey("", strings.Repeat("01", 32))
+	require.NoError(t, err)
+	signer, err := audit.NewSigner(priv)
+	require.NoError(t, err)
+	emitter, err := audit.NewEmitter(audit.Options{
+		BackendURL:        mustParseURL(t, backend.URL),
+		BackendAPIToken:   "tokensecret",
+		Signer:            signer,
+		BufferSize:        2,
+		FlushInterval:     10 * time.Millisecond,
+		HeartbeatInterval: 20 * time.Millisecond,
+		BinaryHash:        "test",
+		Logger:            discard(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = emitter.Close(t.Context()) })
+	metrics := server.NewMetrics()
+	metrics.WatchAudit(emitter)
+	admin := newAuditAdmin(t, metrics, emitter)
+	ready := func() string {
+		w := adminGet(t, admin, "/readyz")
+		assert.Equal(t, http.StatusOK, w.Code, "an outage must not take proxie out of the load balancer")
+		return strings.TrimSpace(w.Body.String())
+	}
+
+	for range 5 {
+		emitter.Emit(audit.NewEvent(audit.Fields{TenantID: "org-1", AgentID: "app-1"}))
+	}
+
+	require.Eventually(t, func() bool { return strings.Contains(ready(), `"audit":"degraded"`) }, 10*time.Second, 5*time.Millisecond)
+	body := adminGet(t, admin, "/metrics").Body.String()
+	assert.InDelta(t, 2, metricValue(t, body, `proxie_audit_queue_length{tenant="org-1"}`), 0)
+	assert.InDelta(t, 3, metricValue(t, body, `proxie_audit_events_dropped_total{tenant="org-1"}`), 0)
+	assert.Positive(t, metricValue(t, body, "proxie_audit_errors_total"))
+	assert.Zero(t, metricValue(t, body, "proxie_audit_last_heartbeat_timestamp_seconds"))
+	assert.NotContains(t, body, "tokensecret")
+
+	down.Store(false)
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(ready(), `"audit":"up"`) && emitter.Status().QueueLength == 0 && !emitter.Status().LastHeartbeat.IsZero()
+	}, 10*time.Second, 5*time.Millisecond)
+	body = adminGet(t, admin, "/metrics").Body.String()
+	assert.InDelta(t, 0, metricValue(t, body, `proxie_audit_queue_length{tenant="org-1"}`), 0)
+	assert.InDelta(t, 2, metricValue(t, body, `proxie_audit_events_sent_total{tenant="org-1"}`), 0)
+	assert.Positive(t, metricValue(t, body, "proxie_audit_last_heartbeat_timestamp_seconds"))
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/schmenniooo/proxie/internal/audit"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/tenants"
 )
@@ -16,31 +17,59 @@ type Pinger interface {
 	Ping(context.Context) error
 }
 
+// auditPingTimeout bounds the check of the audit backend on /readyz. Together
+// with the Redis ping the answer stays below a second, after which many probes
+// give up and would take proxie out of the load balancer.
+const auditPingTimeout = 500 * time.Millisecond
+
+// AuditStatus reports the state of the audit path. Detail returns what is known
+// already, Ping asks the backend. *audit.BatchEmitter implements it.
+type AuditStatus interface {
+	Detail() audit.Detail
+	Ping(context.Context) error
+}
+
 func healthz(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
-// readyz pings Redis within timeout. proxie fails open, so an unreachable
-// Redis stays 200 with redis "down": a cache outage must not take every
-// replica out of the load balancer. The ping error can repeat a Redis URL,
-// so it is neither returned nor logged. A nil Pinger means the cache is
-// disabled: the response is redis "disabled" and nothing is pinged.
-func readyz(logger *slog.Logger, p Pinger, timeout time.Duration) gin.HandlerFunc {
+// readyz reports the state of Redis and of the audit path. proxie fails open
+// for both, so it always answers 200: an outage of either must not take every
+// replica out of the load balancer. Redis is pinged within timeout. The ping
+// error can repeat a Redis URL, so it is neither returned nor logged. A nil
+// Pinger means the cache is disabled and nothing is pinged. A nil AuditStatus
+// means audit is off. With audit on the backend is asked, within
+// auditPingTimeout. Audit is degraded when that fails, and also while events
+// cannot be delivered although the backend answers.
+func readyz(logger *slog.Logger, p Pinger, timeout time.Duration, a AuditStatus) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if p == nil {
-			c.JSON(http.StatusOK, gin.H{"status": "ok", "redis": "disabled"})
-			return
+		status, redis, auditState := "ok", "disabled", audit.StatusDisabled
+		if p != nil {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+			defer cancel()
+			redis = "up"
+			if err := p.Ping(ctx); err != nil {
+				status, redis = "degraded", "down"
+				// err can repeat the Redis URL, which may hold a password.
+				logger.WarnContext(c.Request.Context(), "redis unreachable", slog.String("check", "readyz"))
+			}
 		}
-		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
-		defer cancel()
-
-		status, redis := "ok", "up"
-		if err := p.Ping(ctx); err != nil {
-			status, redis = "degraded", "down"
-			// err can repeat the Redis URL, which may hold a password.
-			logger.WarnContext(c.Request.Context(), "redis unreachable", slog.String("check", "readyz"))
+		if a != nil {
+			// A caller that hangs up must not look like a failing backend.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), auditPingTimeout)
+			defer cancel()
+			err := a.Ping(ctx)
+			auditState = a.Detail().State
+			if err != nil {
+				auditState = audit.StatusDegraded
+				// err can repeat the backend URL, which may hold a password.
+				logger.WarnContext(c.Request.Context(), "audit backend check failed", slog.String("check", "readyz"))
+			}
+			if auditState == audit.StatusDegraded {
+				status = "degraded"
+			}
 		}
-		c.JSON(http.StatusOK, gin.H{"status": status, "redis": redis})
+		c.JSON(http.StatusOK, gin.H{"status": status, "redis": redis, "audit": auditState})
 	}
 }
 

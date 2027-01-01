@@ -163,6 +163,15 @@ func seedCaller(t *testing.T, upstream string) string {
 	return raw
 }
 
+// freeAddr returns a local address that no one listens on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	return ln.Addr().String()
+}
+
 func TestServeSendsAuditEventsToTheBackend(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"usage":{"input_tokens":3,"output_tokens":4}}`)
@@ -177,10 +186,7 @@ func TestServeSendsAuditEventsToTheBackend(t *testing.T) {
 	}))
 	t.Cleanup(backend.Close)
 	storeURL := seedCaller(t, upstream.URL)
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
+	addr, adminAddr := freeAddr(t), freeAddr(t)
 	setEnv(t, map[string]string{
 		"PROXIE_CACHE_ENABLED":           "false",
 		"PROXIE_ADMIN_API_TOKEN":         "admin-secret",
@@ -190,7 +196,7 @@ func TestServeSendsAuditEventsToTheBackend(t *testing.T) {
 		"PROXIE_AUDIT_HOST_KEY":          "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
 		"PROXIE_TENANT_STORE_URL":        storeURL,
 		"PROXIE_ADDR":                    addr,
-		"PROXIE_ADMIN_ADDR":              "127.0.0.1:0",
+		"PROXIE_ADMIN_ADDR":              adminAddr,
 	})
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
@@ -213,6 +219,19 @@ func TestServeSendsAuditEventsToTheBackend(t *testing.T) {
 		_ = resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
 	}, 10*time.Second, 20*time.Millisecond)
+	admin := func(path string) string {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+adminAddr+path, nil)
+		require.NoError(t, err)
+		req.Header.Set(auth.AdminHeader, "admin-secret")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return string(body)
+	}
+	assert.JSONEq(t, `{"status":"ok","redis":"disabled","audit":"up"}`, admin("/readyz"))
+	assert.Contains(t, admin("/metrics"), `proxie_audit_events_dropped_total{tenant="org-1"} 0`)
 	stop() // the shutdown sends what is still queued
 
 	assert.Equal(t, 0, <-exited)
