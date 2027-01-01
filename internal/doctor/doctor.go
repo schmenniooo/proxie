@@ -18,6 +18,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/schmenniooo/proxie/internal/audit"
 	"github.com/schmenniooo/proxie/internal/cache"
 	"github.com/schmenniooo/proxie/internal/config"
 	"github.com/schmenniooo/proxie/internal/logging"
@@ -26,6 +27,9 @@ import (
 
 // upstreamTimeout bounds each upstream check (DNS, TLS and HTTP together).
 const upstreamTimeout = 10 * time.Second
+
+// auditTimeout bounds the audit backend check.
+const auditTimeout = 5 * time.Second
 
 // wantPolicy is the Redis eviction policy proxie needs (see docs/design.md).
 const wantPolicy = "allkeys-lru"
@@ -63,6 +67,9 @@ func Run(ctx context.Context, cfg config.Config, loadErr error) []Result {
 	stored, storeResult := checkTenantStore(ctx, cfg)
 	if storeResult != nil {
 		results = append(results, *storeResult)
+	}
+	if cfg.Audit.Enabled && cfg.Audit.BackendURL.URL != nil {
+		results = append(results, checkAuditBackend(ctx, cfg.Audit))
 	}
 	if cfg.CacheEnabled {
 		results = append(results, checkRedis(ctx, cfg)...)
@@ -113,6 +120,47 @@ func checkTenantStore(ctx context.Context, cfg config.Config) ([]config.Tenant, 
 	}
 	r.Detail = fmt.Sprintf("%s (%d stored caller(s))", safe, len(out))
 	return out, &r
+}
+
+// checkAuditBackend sends the audit backend a signed heartbeat, like GET /readyz
+// does, so it proves the URL, the API token and the host key together. A
+// backend that never saw the host key refuses it: only serve registers it.
+func checkAuditBackend(ctx context.Context, cfg config.Audit) Result {
+	r := Result{Check: "audit backend", Status: Fail}
+	priv, err := audit.LoadHostKey(cfg.HostKeyFile, cfg.HostKey)
+	if err != nil {
+		r.Detail = err.Error()
+		return r
+	}
+	signer, err := audit.NewSigner(priv)
+	if err != nil {
+		r.Detail = err.Error()
+		return r
+	}
+	safe := config.RedactURL(cfg.BackendURL.URL)
+	client := audit.NewClient(cfg.BackendURL.URL, cfg.BackendAPIToken, auditTimeout)
+	start := time.Now()
+	err = audit.CheckBackend(ctx, client, signer)
+	switch {
+	case err == nil:
+		r.Status = Pass
+		r.Detail = fmt.Sprintf("%s heartbeat accepted in %s", safe, roundDuration(time.Since(start)))
+	case errors.Is(err, audit.ErrUnauthorized):
+		r.Detail = safe + " is reachable, but it did not accept the API token or the host key. " +
+			"If this host key is new, start proxie once to register it"
+	default:
+		r.Detail = fmt.Sprintf("%s: %v", safe, withoutURL(err))
+	}
+	return r
+}
+
+// withoutURL removes the URL that a *url.Error repeats, because it may hold a
+// password or a key in its query.
+func withoutURL(err error) error {
+	if ue := (*url.Error)(nil); errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }
 
 // Failed reports whether any check failed.
@@ -247,11 +295,7 @@ func checkUpstream(ctx context.Context, u *url.URL) Result {
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		// A *url.Error repeats the URL, which may hold a key in its query.
-		if ue := (*url.Error)(nil); errors.As(err, &ue) {
-			err = ue.Err
-		}
-		r.Status, r.Detail = Fail, "HTTP: "+err.Error()
+		r.Status, r.Detail = Fail, "HTTP: "+withoutURL(err).Error()
 		return r
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))

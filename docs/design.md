@@ -486,7 +486,7 @@ share the code paths of the server, so they cannot drift from it.
 | Command | Purpose |
 | --- | --- |
 | `proxie serve` | The proxy. The default when no command is given, so `proxie --addr :9000` works too |
-| `proxie doctor` | Checks config, Redis when the cache is enabled (PING, latency, `maxmemory-policy`), each upstream (DNS, TLS, HTTP) and the log file. The Redis checks are skipped when `PROXIE_CACHE_ENABLED=false`. The upstream request carries no provider key (proxie holds none), so 401/403 is the expected answer and is reported as "reachable, auth required"; it proves reachability, not that a key works. `pass`, `warn` or `fail` per check, table or `--json`, exit code 1 when a check fails |
+| `proxie doctor` | Checks config, Redis when the cache is enabled (PING, latency, `maxmemory-policy`), each upstream (DNS, TLS, HTTP) and the log file. The Redis checks are skipped when `PROXIE_CACHE_ENABLED=false`. With audit on it also checks the tenant store and sends the audit backend a signed heartbeat, which proves the URL, the API token and the host key. It never registers the host key, so a new key fails until `serve` has run once. That heartbeat has an epoch of its own that no events follow. The upstream request carries no provider key (proxie holds none), so 401/403 is the expected answer and is reported as "reachable, auth required"; it proves reachability, not that a key works. `pass`, `warn` or `fail` per check, table or `--json`, exit code 1 when a check fails |
 | `proxie config` | The resolved config with secrets masked (`Config.LogValue`), text or `--json` |
 | `proxie version` | Version and commit, set via ldflags at build time |
 

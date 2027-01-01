@@ -497,7 +497,7 @@ func (e *BatchEmitter) register(ctx context.Context) {
 func (e *BatchEmitter) failed(err error) {
 	e.errors.Add(1)
 	e.degraded.Store(true)
-	if errors.Is(err, errUnauthorized) {
+	if errors.Is(err, ErrUnauthorized) {
 		e.registered = false
 	}
 }

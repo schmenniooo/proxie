@@ -85,11 +85,12 @@ proxie version
 latency, `maxmemory-policy` is `allkeys-lru`), every upstream URL (DNS,
 TLS handshake, the base URL answers) and, when `PROXIE_LOG_FILE` is set,
 that the log file is writable. The Redis checks are skipped when the
-cache is disabled. Each check
-ends in `pass`, `warn` or `fail`. proxie holds no provider keys, so the
-upstream request is unauthenticated: 401 or 403 is the expected answer and is
-shown as "reachable, auth required". It proves the upstream is reachable, not
-that a key works.
+cache is disabled. With audit on it also checks the tenant store and sends
+the audit backend a test request. Each check ends in `pass`, `warn` or
+`fail`. proxie holds no provider keys, so the upstream request is
+unauthenticated: 401 or 403 is the expected answer and is shown as
+"reachable, auth required". It proves the upstream is reachable, not that a
+key works.
 
 The image's entrypoint is the CLI and its default command is `serve`. It is
 distroless (no shell), so run the commands directly:

@@ -29,9 +29,9 @@ var errRejected = errors.New("audit: backend rejected the request")
 // example because the answer to an earlier attempt was lost.
 var errDuplicate = errors.New("audit: backend already has the content")
 
-// errUnauthorized marks an answer saying the backend does not accept the host
+// ErrUnauthorized marks an answer saying the backend does not accept the host
 // key or the API token.
-var errUnauthorized = errors.New("audit: backend did not authorize the request")
+var ErrUnauthorized = errors.New("audit: backend did not authorize the request")
 
 // Client posts signed batches, heartbeats and key registration to the
 // audit backend. The backend API token is sent as a header and never logged.
@@ -92,7 +92,7 @@ func (c *Client) SendHeartbeat(ctx context.Context, hb Heartbeat) error {
 
 // post sends payload as JSON to path below the backend URL. A 2xx answer is
 // success. The error wraps errRejected when a retry cannot help, errDuplicate or
-// errUnauthorized.
+// ErrUnauthorized.
 func (c *Client) post(ctx context.Context, path string, payload any) error {
 	if c == nil || c.base == nil {
 		return fmt.Errorf("audit: backend URL is unset")
@@ -121,7 +121,7 @@ func (c *Client) post(ctx context.Context, path string, payload any) error {
 	case http.StatusConflict:
 		return errDuplicate
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("%w: status %d", errUnauthorized, code)
+		return fmt.Errorf("%w: status %d", ErrUnauthorized, code)
 	default:
 		// Everything else can recover without a change to the batch: 5xx and
 		// 429 pass, and a redirect or 404 points at a URL an operator can
